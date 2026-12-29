@@ -3,7 +3,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlomoClient } from '../src/flomo/client.js';
-import { v1 } from '../src/flomo/types.js';
+import { v2 } from '../src/flomo/types.js';
 import { registerInsights } from '../src/tools/insight.js';
 import type { ToolContext } from '../src/tools/result.js';
 import { openStore } from './helpers.js';
@@ -36,30 +36,33 @@ describe('flomo_insights MCP 入口', () => {
     const { tools } = await client.listTools();
     expect(tools.map(t => t.name)).toEqual(['flomo_insights', 'flomo_generate_insight']);
     const input = tools[0].inputSchema;
-    expect(Object.keys(input.properties ?? {}).sort()).toEqual(['chat_id', 'page', 'task_id', 'view']);
-    expect(input.properties?.view).toMatchObject({ enum: ['history', 'templates', 'quota'] });
+    expect(Object.keys(input.properties ?? {})).toEqual(expect.arrayContaining(['chat_id', 'page', 'task_id', 'view', 'full', 'from', 'to', 'source', 'insight_id']));
+    expect(input.properties?.view).toMatchObject({ enum: ['history', 'templates', 'quota', 'tasks', 'perspectives'] });
     expect(input.additionalProperties).toBe(false);
     expect(tools[0].annotations?.readOnlyHint).toBe(true);
     expect(tools[1].annotations).toMatchObject({ readOnlyHint: false, idempotentHint: false });
-    expect(tools[1].inputSchema.required).toEqual(['template_id']);
+    expect(Object.keys(tools[1].inputSchema.properties ?? {})).toEqual(expect.arrayContaining(['template_id', 'memo_id', 'related_to', 'search_ref', 'origin_insight_id']));
   });
 
   it('所有正常入口均只访问允许的读取接口', async () => {
-    apiCall.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce({ chat_id: '42', content: '全文' });
+    apiCall.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([{ chat_id: '42', content: '全文' }]);
     for (const input of [{}, { view: 'templates' }, { view: 'history', chat_id: '42' }]) {
       expect((await call(input)).isError).toBeFalsy();
     }
     expect(apiCall.mock.calls).toEqual([
-      ['GET', v1('/memo/insight/history'), { page: 1, page_size: 10 }],
-      ['GET', v1('/memo/insight/templates/with_category')],
-      ['GET', v1('/memo/insight/tasks/42'), { mark_viewed: 0 }],
+      ['GET', v2('/memo/insight/history'), { page: 1, page_size: 10 }],
+      ['GET', v2('/memo/insight/home')],
+      ['GET', v2('/memo/insight/history'), { page: 1, page_size: 50 }],
     ]);
   });
 
   it('拒绝生成、旧参数和非法组合，校验失败时不发出请求', async () => {
     for (const input of [
       { mode: 'memo', slug: 'abcd' }, { mode: 'query', template_id: '1' }, { mode: 'related', slug: 'abcd' },
-      { view: 'query' }, { view: 'generate' }, { full: true }, { keyword: '测试' },
+      { view: 'query' }, { view: 'generate' }, { full: 'true' }, { keyword: '测试' },
+      { view: 'templates', full: true }, { view: 'templates', page: 1, template_id: 2 },
+      { view: 'tasks', from: '2026-01-01' }, { view: 'perspectives' }, { insight_id: '42' },
+      { view: 'perspectives', insight_id: '..' }, { view: 'perspectives', insight_id: '42', page: 1 },
       { page: -1 }, { page: 0 }, { page: 1.2 }, { page: '2' }, { page: 100_001 },
       { chat_id: '  ' }, { chat_id: '..' }, { chat_id: 'id', page: 1 }, { chat_id: 'id', view: 'templates' },
       { task_id: '' }, { task_id: '..' }, { task_id: 'a/b' }, { task_id: 'foo', page: 1 },
@@ -79,6 +82,10 @@ describe('flomo_insights MCP 入口', () => {
       { template_id: 2, from: '2026-02-29', to: '2026-03-01' },
       { template_id: 2, from: '2026-03-01', to: '2026-02-28' },
       { template_id: 2, tag: '# ' }, { template_id: 2, keyword: '  ' }, { template_id: 2, page: 1 },
+      { memo_id: 'a' }, { memo_id: 'memo', related_to: 'memo' }, { template_id: 2, memo_id: 'memo' },
+      { memo_id: 'memo', tag: '学习' }, { template_id: 2, tag: ['#'] }, { template_id: 2, exclude_same_tag: false },
+      { related_to: 'memo', template_id: 2 }, { search_ref: 'invalid' },
+      { origin_insight_id: 'abc' }, { origin_insight_id: '../abc', template_id: 2 },
     ]) {
       expect((await submit(input)).isError, JSON.stringify(input)).toBe(true);
     }

@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FlomoApiError, FlomoWriteUnknownError } from '../src/errors.js';
 import { FlomoClient } from '../src/flomo/client.js';
 import { v1, v2 } from '../src/flomo/types.js';
-import { generateInput, generateInsight, quota, readInsightTask } from '../src/tools/insight-task.js';
+import { generateInput, generateInsight, quota } from '../src/tools/insight-task.js';
+import { readInsightTask } from '../src/tools/insight-result.js';
 import type { ToolContext } from '../src/tools/result.js';
-import { openStore, tempDir } from './helpers.js';
+import { accountReader, openStore, tempDir } from './helpers.js';
 
 const ok = (data: unknown) => Response.json({ code: 0, data });
 const user = (remaining: unknown) => ok({ id: 42, insight_remaining: remaining });
@@ -122,13 +123,13 @@ describe('生成结果回查', () => {
     const result = await generateInsight(ctx, request);
     expect(result.task_id).toBe('9');
     expect(result).not.toHaveProperty('chat_id');
-    expect(await readInsightTask(ctx.client, result.task_id)).toEqual({ task_id: '9', status: 'running' });
+    expect(await readInsightTask(ctx, result.task_id)).toEqual({ task_id: '9', status: 'running' });
   });
 
   it('完成后只返回同一任务的最终原文，不输出思考过程或链接', async () => {
     const record = { task_id, status: 'completed', chat_id: 'chat-1', content: '\n# 原文\r\n ', think: 'private' };
     const apiCall = vi.fn().mockResolvedValueOnce(record);
-    const result = await readInsightTask({ apiCall }, task_id);
+    const result = await readInsightTask(accountReader(apiCall), task_id);
     expect(result).toMatchObject({ content: record.content, chat_id: record.chat_id, task_id, status: 'completed' });
     expect(result).not.toHaveProperty('think');
     expect(apiCall).toHaveBeenCalledExactlyOnceWith('GET', v2('/memo/insight/tasks/' + task_id), { mark_viewed: 'false' });
@@ -136,7 +137,7 @@ describe('生成结果回查', () => {
 
   it('笔记不足失败时不返回部分内容，不自动扩大范围或重新生成', async () => {
     const apiCall = vi.fn().mockResolvedValue({ task_id, status: 'failed', error_message: '笔记太少 private', content: 'private' });
-    const result = await readInsightTask({ apiCall }, task_id);
+    const result = await readInsightTask(accountReader(apiCall), task_id);
     expect(result).toMatchObject({ status: 'failed', code: 'insufficient_memos' });
     expect(JSON.stringify(result)).not.toContain('private');
     expect(apiCall).toHaveBeenCalledTimes(1);
@@ -151,7 +152,7 @@ describe('生成结果回查', () => {
     { task_id, status: 'unexpected', chat_id: 'c', content: 'private' },
   ])('归属不明、缺字段或无法确认完成均不作为成品', async record => {
     const apiCall = vi.fn().mockResolvedValueOnce(record);
-    await expect(readInsightTask({ apiCall }, task_id)).rejects.toThrow(FlomoApiError);
+    await expect(readInsightTask(accountReader(apiCall), task_id)).rejects.toThrow(FlomoApiError);
     expect(apiCall).toHaveBeenCalledTimes(1);
   });
 });

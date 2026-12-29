@@ -1,96 +1,109 @@
 import { z } from 'zod';
-import {
-  FlomoApiError, FlomoArgumentError, FlomoInsightError, FlomoWriteUnknownError, insightRejection,
-} from '../errors.js';
-import type { FlomoClient } from '../flomo/client.js';
-import { asRecord } from '../flomo/memos.js';
+import { FlomoArgumentError, FlomoInsightError, FlomoWriteUnknownError } from '../errors.js';
+import type { ApiParams } from '../flomo/client.js';
+import { fetchDetail, requireSlugArg } from '../flomo/memos.js';
 import { v2 } from '../flomo/types.js';
-import { verifyOwner, type ToolContext } from './result.js';
+import { recommendations } from './get.js';
+import { readPerspectives, taskIdentifier } from './insight-result.js';
+import { ownedReceipt, requireFeature, verifyOwner, type ToolContext } from './result.js';
+import { searchResults } from './semantic.js';
 
-const tasks = v2('/memo/insight/tasks');
-const taskId = /^[\w=-]{1,256}$/;
-
-function taskIdentifier(value: unknown) {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
-  return typeof value === 'string' && taskId.test(value) ? value : undefined;
-}
-
+const tag = z.string().trim().min(1);
 export const generateInput = z.object({
-  template_id: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  template_id: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  memo_id: z.string().optional(),
+  related_to: z.string().optional(),
+  exclude_same_tag: z.boolean().optional(),
+  search_ref: z.string().uuid().optional(),
+  origin_insight_id: z.string().optional(),
   from: z.string().date().optional(),
   to: z.string().date().optional(),
-  tag: z.string().trim().min(1).optional(),
+  tag: z.union([tag, z.array(tag).min(1)]).optional(),
   keyword: z.string().trim().min(1).optional(),
 }).strict();
+type Input = z.infer<typeof generateInput>;
 
 export async function quota(ctx: ToolContext) {
-  const { insightRemaining } = await verifyOwner(ctx);
-  if (insightRemaining == null) throw new FlomoInsightError('quota_unavailable', '无法确认洞察剩余额度，未提交生成。');
-  return { insight_remaining: insightRemaining };
+  const { insightRemaining, singleTrial } = await verifyOwner(ctx);
+  if (insightRemaining == null && singleTrial == null) {
+    throw new FlomoInsightError('quota_unavailable', '无法确认洞察剩余额度，未提交生成。');
+  }
+  return { insight_remaining: insightRemaining, single_memo_trial: singleTrial };
 }
 
-export async function generateInsight(ctx: ToolContext, args: z.infer<typeof generateInput>) {
-  const { template_id, from, to, keyword } = args;
-  const tag = args.tag?.replace(/^#/, '').trim();
-  if (tag === '') throw new FlomoArgumentError('tag 不能为空');
+function validate(args: Input) {
+  const { template_id, memo_id, related_to, origin_insight_id, search_ref, from, to, keyword } = args;
+  const modes = [memo_id, related_to, origin_insight_id, search_ref].filter(v => v != null).length;
+  if (modes > 1 || (!modes && !template_id) || (origin_insight_id != null && !template_id)
+    || ((memo_id != null || related_to != null) && template_id != null)) {
+    throw new FlomoArgumentError('请选择模板、单条、相关、搜索结果或换视角中的一种。换视角需同时给出模板。');
+  }
+  if (modes && (from || to || args.tag || keyword)) throw new FlomoArgumentError('仅按模板生成时可指定筛选条件。');
+  if (args.exclude_same_tag != null && related_to == null) throw new FlomoArgumentError('仅相关洞察可排除同标签。');
+  if (memo_id != null) requireSlugArg(memo_id, 'memo_id');
+  if (related_to != null) requireSlugArg(related_to, 'related_to');
+  if (origin_insight_id != null && !taskIdentifier(origin_insight_id)) throw new FlomoArgumentError('无效的原洞察 ID。');
   if (!!from !== !!to || (from && to && from > to)) {
     throw new FlomoArgumentError('from 和 to 需成对提供，起始日不能晚于结束日');
   }
-  // The web app uses the template's saved scope on the home screen and
-  // explicit query parameters when the user supplies a search range.
-  const params = from || tag || keyword
-    ? {
-      source: 'query', template_id, memo_slugs: [], prompt_version: 'v3',
-      begin_at: from ?? '', end_at: to ?? '', tags: tag ? [tag] : [], search_keyword: keyword ?? '',
+  const tags = [args.tag ?? []].flat().map(t => t.replace(/^#/, '').trim());
+  if (tags.includes('')) throw new FlomoArgumentError('tag 不能为空');
+  return [...new Set(tags)];
+}
+
+async function parameters(ctx: ToolContext, args: Input, tags: string[]): Promise<ApiParams> {
+  const { template_id, memo_id, related_to, search_ref, origin_insight_id, from, to, keyword } = args;
+  if (origin_insight_id) {
+    const { items } = await readPerspectives(ctx.client, origin_insight_id);
+    if (!items.some(t => t.template_id === template_id)) throw new FlomoArgumentError('此视角不适用于原洞察。');
+    return { source: 'memo', entry: 'switch', origin_insight_id, template_id };
+  }
+  if (memo_id) {
+    const memo = await fetchDetail(ctx.client, ctx.store.ownerId, memo_id.trim());
+    if (memo.deleted_at) throw new FlomoArgumentError('笔记已在回收站。');
+    return { source: 'memo', memo_slugs: [memo.slug], template_id: 0 };
+  }
+  const query = { prompt_version: 'v3', begin_at: from ?? '', end_at: to ?? '', tags, search_keyword: keyword ?? '' };
+  if (related_to) {
+    const seed = related_to.trim();
+    const related = await recommendations(ctx, seed, args.exclude_same_tag);
+    if (!related.length) throw new FlomoInsightError('insufficient_memos', '没有可用的相关笔记，未提交生成。');
+    return { ...query, source: 'recommended', memo_slugs: [seed, ...related.slice(0, 19).map(item => item.id)] };
+  }
+  if (search_ref) {
+    const { question, hits } = searchResults(ctx, search_ref);
+    if (hits.length < 2 || hits.some(hit => ctx.store.read.memo(hit.id)?.deleted_at)) {
+      throw new FlomoInsightError('insufficient_memos', '搜索命中不足两条或有笔记已删除，请重新搜索。');
     }
+    return { ...query, source: 'search', memo_slugs: hits.map(hit => hit.id), search_keyword: question, template_id: template_id ?? 0 };
+  }
+  return from || tags.length || keyword
+    ? { ...query, source: 'query', template_id, memo_slugs: [] }
     : { source: 'query', template_id, entry: 'home', timezone: 'Asia/Shanghai' };
-  // Serialize check and submit across local processes sharing this account's DB.
+}
+
+export async function generateInsight(ctx: ToolContext, args: Input) {
+  const tags = validate(args);
   const lease = ctx.store.tryInsightLock();
   if (!lease) throw new FlomoInsightError('insight_busy', '当前账号正在提交洞察，勿重复提交。');
   try {
-    const { insight_remaining } = await quota(ctx);
-    if (!insight_remaining) throw new FlomoInsightError('quota_exhausted', '今日洞察额度已用尽，未提交生成。');
+    const user = await verifyOwner(ctx);
+    const trial = args.memo_id && user.hasPro === false && user.singleTrial != null;
+    requireFeature(user, trial ? 'trial' : args.related_to ? 'related' : 'PRO');
+    const left = trial ? user.singleTrial : user.insightRemaining;
+    if (left == null) throw new FlomoInsightError('quota_unavailable', '无法确认洞察剩余额度，未提交生成。');
+    if (!left) throw new FlomoInsightError('quota_exhausted', '可用洞察额度已用尽，未提交生成。');
+    const params = await parameters(ctx, args, tags);
     if (!ctx.store.renewInsightLock(lease)) throw new FlomoInsightError('insight_busy', '提交等待时间过长，未生成洞察。');
-    const receipt = asRecord(await ctx.client.apiCall('POST', tasks, params));
-    const id = taskIdentifier(receipt?.task_id);
+    const receipt = await ctx.client.apiCall('POST', v2('/memo/insight/tasks'), params);
+    const id = taskIdentifier(ownedReceipt(ctx, receipt).task_id);
     if (!id) throw new FlomoWriteUnknownError();
     return { status: 'submitted', task_id: id, message: '用 flomo_insights 传 task_id 查询结果，勿重复生成。' };
   } finally {
     try {
       ctx.store.releaseInsightLock(lease);
     } catch {
-      // A failed cleanup cannot invalidate a receipt. The lease will expire.
+      // The lease will expire. A cleanup failure cannot invalidate a receipt.
     }
   }
-}
-
-export async function readInsightTask(client: Pick<FlomoClient, 'apiCall'>, id: string) {
-  if (!taskId.test(id)) throw new FlomoArgumentError('无效的 task_id');
-  const data = asRecord(await client.apiCall('GET', tasks + '/' + id, { mark_viewed: 'false' }));
-  const task = asRecord(data?.task) ?? data;
-  if (!task || taskIdentifier(task.task_id) !== id) throw new FlomoApiError('无法确认洞察任务 ID');
-  const { status } = task;
-  if (status === 'running') return { task_id: id, status };
-  if (status === 'failed') {
-    const failure = insightRejection(task.error_message ?? task.fail_reason ?? task.message ?? task.error, task.error_code);
-    return { task_id: id, status, code: failure?.code ?? 'generation_failed', message: failure?.message ?? '洞察生成失败，请先核对额度和历史。' };
-  }
-  if (status !== 'completed') throw new FlomoApiError('无法确认洞察进度，请用原 task_id 核对，勿重复生成。');
-  const item = asRecord(task.insight) ?? task;
-  if ((item.task_id != null && taskIdentifier(item.task_id) !== id)
-    || (item.chat_id && task.chat_id && item.chat_id !== task.chat_id)) {
-    throw new FlomoApiError('洞察结果与请求的任务不一致');
-  }
-  const chat = item.chat_id || task.chat_id;
-  const content = item.content ?? task.content;
-  if (typeof chat !== 'string' || !chat.trim() || typeof content !== 'string' || !content.trim()) {
-    throw new FlomoApiError('洞察缺少 chat_id 或正文，请用原 task_id 核对，勿重复生成。');
-  }
-  return {
-    task_id: id, status, chat_id: chat, content,
-    title: item.formatted_title ?? task.formatted_title ?? item.title ?? task.title,
-    source: item.source ?? task.source, created_at: task.created_at ?? item.created_at,
-    template_id: task.template_id ?? item.template_id,
-    template_name: task.template_name ?? item.template_name ?? item.template_title,
-  };
 }

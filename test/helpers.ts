@@ -23,6 +23,10 @@ export function openStore(root = tempDir(), id = '42') {
   return store;
 }
 
+export function accountReader(apiCall = vi.fn<FlomoClient['apiCall']>()) {
+  return { client: { apiCall, invalidate: vi.fn() }, store: { ownerId: '42' } };
+}
+
 export function memo(slug: string, overrides: Partial<Memo> = {}): Memo {
   return {
     slug, creator_id: '42', content: '<p>一条记录</p>', tags: [], files: [], pin: 0,
