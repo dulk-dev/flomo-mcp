@@ -68,7 +68,7 @@ function toQuery(params: Record<string, unknown>): string {
 
 export type Identity = {
   id: string; name: string; insightRemaining: number | null;
-  singleTrial?: number; hasPro?: boolean; hasMax?: boolean; aiEnabled?: boolean; relatedEnabled?: boolean;
+  singleTrial?: number; hasPro?: boolean; aiEnabled?: boolean; relatedEnabled?: boolean;
 };
 
 function expiryTime(date: unknown) {
@@ -78,15 +78,10 @@ function expiryTime(date: unknown) {
 function benefits(user: Record<string, unknown>) {
   // Leave unknown tiers to the server. An explicitly disabled AI setting takes precedence.
   const result: Omit<Identity, 'id' | 'name' | 'insightRemaining'> = {};
-  const tier = user.pro_type;
-  const extra = asObject(user.user_extra);
-  if (tier === 'free' || tier === 'pro' || tier === 'max' || tier === 'navi') {
-    const maxExpiry = extra?.max_expired_at || user.pro_expired_at;
-    const dates = tier === 'navi' ? [extra?.navi_expired_at, maxExpiry] : [tier === 'max' ? maxExpiry : user.pro_expired_at];
-    const expiries = dates.map(expiryTime).filter(Number.isFinite);
-    if (tier === 'free' || expiries.length) result.hasPro = tier !== 'free' && Math.max(...expiries) > Date.now();
-    if (tier === 'pro' || tier === 'free') result.hasMax = false;
-    else if (result.hasPro != null) result.hasMax = result.hasPro;
+  if (user.pro_type === 'free') result.hasPro = false;
+  if (user.pro_type === 'pro') {
+    const expires = expiryTime(user.pro_expired_at);
+    if (Number.isFinite(expires)) result.hasPro = expires > Date.now();
   }
   const settings = Array.isArray(user.user_settings) ? user.user_settings : [];
   const setting = settings.find(s => Number(s?.type) === 1014);

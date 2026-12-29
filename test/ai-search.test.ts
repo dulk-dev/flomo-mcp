@@ -108,7 +108,7 @@ describe('flomo 网页语义搜索', () => {
 
   it.each([
     ['请升级至 PRO private', 'pro_required'],
-    ['仅限 MAX 会员 private', 'max_required'],
+    ['会员等级不足 private', 'ai_unavailable'],
     ['AI 已关闭 private', 'ai_disabled'],
   ])('根据显式拒绝原因返回 %s 对应的权限错误', async (message, code) => {
     const input = frame({ type: 'error', content: message });

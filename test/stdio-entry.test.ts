@@ -43,11 +43,11 @@ describe('stdio 握手与工具调用', () => {
     expect(readFileSync(old, 'utf8')).toBe('{"access_token":"stdio-test-token"}');
   }, 15_000);
 
-  it('固定 13 个工具，查询、统计、引用、推荐、修订、回顾与洞察可直接调用', async () => {
+  it('固定 12 个工具，查询、统计、引用、推荐、修订、回顾与洞察可直接调用', async () => {
     const { root, client, call } = await connect();
     const { tools } = await client.listTools();
     expect(tools.map(t => t.name).sort()).toEqual([
-      'flomo_create', 'flomo_generate_insight', 'flomo_get', 'flomo_insights', 'flomo_memory', 'flomo_review',
+      'flomo_create', 'flomo_generate_insight', 'flomo_get', 'flomo_insights', 'flomo_review',
       'flomo_save_insight_template', 'flomo_search',
       'flomo_stats', 'flomo_status', 'flomo_tags', 'flomo_update', 'flomo_voice',
     ]);
@@ -77,9 +77,8 @@ describe('stdio 握手与工具调用', () => {
     expect(await call('insights')).toMatchObject({ items: [{ chat_id: 'test', title: '洞察' }] });
   }, 15_000);
 
-  it('会员限制不影响其他读取，语义搜索只发一次请求，生成时沿用原问题及所有命中', async () => {
+  it('语义搜索只发一次请求，生成时沿用原问题及所有命中', async () => {
     const { call } = await connect();
-    expect(await call('memory', {}, true)).toMatchObject({ code: 'max_required' });
     expect(await call('search', { keyword: '书', question: '读书' }, true)).toMatchObject({ code: 'invalid_argument' });
     const page = await call('search', { question: '读书', limit: 1 });
     expect(page).toMatchObject({ items: [{ id: 'target', relevance: 0.9 }], total: 2, search_ref: expect.any(String) });

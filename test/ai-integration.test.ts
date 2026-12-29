@@ -200,9 +200,9 @@ describe('洞察数据来源', () => {
 
   it('异步失败同样保留简短的会员提示，不回传上游原文', async () => {
     const ctx = await ready();
-    ctx.api.mockResolvedValueOnce({ ...receipt, status: 'failed', error_message: '仅限 MAX 会员 private' });
+    ctx.api.mockResolvedValueOnce({ ...receipt, status: 'failed', error_message: '仅限 PRO 会员 private' });
     const failed = await readInsightTask(ctx, receipt.task_id);
-    expect(failed).toMatchObject({ status: 'failed', code: 'max_required' });
+    expect(failed).toMatchObject({ status: 'failed', code: 'pro_required' });
     expect(JSON.stringify(failed)).not.toContain('private');
   });
 });

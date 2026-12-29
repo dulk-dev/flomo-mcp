@@ -49,19 +49,18 @@ export async function verifyOwner({ client, store }: ToolContext) {
   return user;
 }
 
-export function requireFeature(user: Identity, tier: 'MAX' | 'PRO' | 'related' | 'trial') {
+export function requireFeature(user: Identity, feature: 'PRO' | 'related' | 'trial') {
   if (user.aiEnabled === false) throw new FlomoFeatureError('ai_disabled', '请先在 flomo 设置中开启 AI 功能。');
-  if (tier === 'MAX' && user.hasMax === false) throw new FlomoFeatureError('max_required', '读取记忆档案需要 flomo MAX。');
-  if ((tier === 'PRO' || tier === 'related') && user.hasPro === false && !user.hasMax) {
+  if (feature !== 'trial' && user.hasPro === false) {
     throw new FlomoFeatureError('pro_required', '此功能需要 flomo PRO 或更高会员。');
   }
-  if (tier === 'related' && user.relatedEnabled === false) {
+  if (feature === 'related' && user.relatedEnabled === false) {
     throw new FlomoFeatureError('ai_disabled', '请先在 flomo 设置中开启「相关笔记」。');
   }
 }
 
-export async function verifyFeature(ctx: ToolContext, tier: 'MAX' | 'PRO' | 'related') {
-  requireFeature(await verifyOwner(ctx), tier);
+export async function verifyFeature(ctx: ToolContext, feature: 'PRO' | 'related') {
+  requireFeature(await verifyOwner(ctx), feature);
 }
 
 function result(data: unknown): CallToolResult {

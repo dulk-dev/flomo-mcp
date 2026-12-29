@@ -6,7 +6,7 @@ import type { ToolContext } from '../src/tools/result.js';
 
 function fixture(snapshot: unknown, user: Record<string, unknown> = {}) {
   const client = {
-    verifyIdentity: vi.fn().mockResolvedValue({ id: '42', hasPro: true, hasMax: false, aiEnabled: true, ...user }),
+    verifyIdentity: vi.fn().mockResolvedValue({ id: '42', hasPro: true, aiEnabled: true, ...user }),
     apiCall: vi.fn().mockResolvedValue(snapshot),
     invalidate: vi.fn(),
   };
@@ -117,10 +117,9 @@ describe('认知地图快照', () => {
     expect(other.client.apiCall).not.toHaveBeenCalled();
   });
 
-  it('MAX 会员也可查看已有地图，关闭 AI 后在获取快照前退出', async () => {
-    const member = { hasPro: false, hasMax: true };
-    expect(await readCognitiveMap(fixture(map, member).ctx, 1)).toMatchObject({ status: 'completed' });
-    const { ctx, client } = fixture(map, { ...member, aiEnabled: false });
+  it('权益未知时由服务端判断，关闭 AI 后在获取快照前退出', async () => {
+    expect(await readCognitiveMap(fixture(map, { hasPro: undefined }).ctx, 1)).toMatchObject({ status: 'completed' });
+    const { ctx, client } = fixture(map, { aiEnabled: false });
     await expect(readCognitiveMap(ctx, 1)).rejects.toMatchObject({ code: 'ai_disabled' });
     expect(client.apiCall).not.toHaveBeenCalled();
   });

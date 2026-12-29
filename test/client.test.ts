@@ -116,24 +116,24 @@ describe('AI 权益与传输', () => {
   const future = '2099-01-01 00:00:00';
   const past = '2020-01-01 00:00:00';
   it.each([
-    [{ pro_type: 'free' }, { hasPro: false, hasMax: false }],
-    [{ pro_type: 'pro', pro_expired_at: future }, { hasPro: true, hasMax: false }],
-    [{ pro_type: 'pro', pro_expired_at: past }, { hasPro: false, hasMax: false }],
-    [{ pro_type: 'max', pro_expired_at: past, user_extra: { max_expired_at: future } }, { hasPro: true, hasMax: true }],
-    [{ pro_type: 'navi', pro_expired_at: future, user_extra: { navi_expired_at: past } }, { hasPro: true, hasMax: true }],
+    [{ pro_type: 'free' }, false],
+    [{ pro_type: 'pro', pro_expired_at: future }, true],
+    [{ pro_type: 'pro', pro_expired_at: past }, false],
+    [{ pro_type: 'pro', pro_expired_at: 'invalid' }, undefined],
+    [{ pro_type: 'unknown', pro_expired_at: past }, undefined],
   ])('识别有效期、开关和独立试用额度 %j', async (tier, expected) => {
     const { client, fetcher } = fixture();
     fetcher.mockResolvedValueOnce(success({
       id: 12, ...tier, user_settings: [{ type: '1014', value: '1' }, { type: 1006, value: 0 }],
       insight_remaining: { remaining: '0', single_memo_trial_info: { remaining: 1 } },
     }));
-    expect(await client.verifyIdentity()).toMatchObject({
-      ...expected, aiEnabled: true, relatedEnabled: false, insightRemaining: 0, singleTrial: 1,
-    });
+    const user = await client.verifyIdentity();
+    expect(user.hasPro).toBe(expected);
+    expect(user).toMatchObject({ aiEnabled: true, relatedEnabled: false, insightRemaining: 0, singleTrial: 1 });
   });
 
   it.each([
-    ['请升级至 MAX 会员', 'max_required'], ['仅 PRO 用户可用', 'pro_required'], ['AI 功能已关闭', 'ai_disabled'],
+    ['请升级至更高等级会员', 'ai_unavailable'], ['仅 PRO 用户可用', 'pro_required'], ['AI 功能已关闭', 'ai_disabled'],
   ])('明确的权益拒绝不会让整个账号失效 %s', async (message, code) => {
     const { client, fetcher } = fixture();
     fetcher.mockResolvedValueOnce(identity())
@@ -146,7 +146,7 @@ describe('AI 权益与传输', () => {
 
   it.each([-10, -11, '-10', '-11'])('登录失效优先于权限提示 %s', async code => {
     const { client, fetcher } = fixture();
-    fetcher.mockResolvedValueOnce(identity()).mockResolvedValueOnce(Response.json({ code, message: '仅限 MAX 会员' }));
+    fetcher.mockResolvedValueOnce(identity()).mockResolvedValueOnce(Response.json({ code, message: '仅限 PRO 会员' }));
     await client.verifyIdentity();
     await expect(client.searchStream('私密')).rejects.toThrow(FlomoAuthError);
     expect(() => client.assertAuthorized()).toThrow(FlomoAuthError);

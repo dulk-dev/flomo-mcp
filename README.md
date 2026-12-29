@@ -1,12 +1,12 @@
 # flomo-mcp
 
-供个人使用的本地 stdio MCP 服务。提供 13 个工具，支持中文检索、语义搜索、批量阅读、双向引用、创建与编辑、统计、回顾、AI 洞察、记忆和录音处理。需要 Node.js 22.23.4 及以上，使用 Node 内置的 SQLite。
+供个人使用的本地 stdio MCP 服务。提供 12 个工具，支持中文检索、语义搜索、批量阅读、双向引用、创建与编辑、统计、回顾、AI 洞察和录音处理。需要 Node.js 22.23.4 及以上，使用 Node 内置的 SQLite。
 
 这是非官方客户端，依赖 flomo 网页接口。接口行为、访问权限可能变化。凭据应使用网页访问凭据，不能假定[官方 MCP](https://help.flomoapp.com/advance/mcp/) 的个人令牌可以通用。
 
 ## 接入
 
-在 MCP 客户端的用户级配置中加入以下内容。语义搜索、主动生成洞察、模板保存、记忆与录音处理需要 2.1.0 及以上版本。若客户端固定使用 2.0.0，请升级后重启。也可以按下文从源码构建。
+在 MCP 客户端的用户级配置中加入以下内容。语义搜索、主动生成洞察、模板保存与录音处理需要 2.1.0 及以上版本。若客户端固定使用 2.0.0，请升级后重启。也可以按下文从源码构建。
 
 ```json
 {
@@ -43,7 +43,6 @@
 | `flomo_insights` | 只读。查历史、任务、原文与引用、可用视角、模板和额度 |
 | `flomo_generate_insight` | 生成新洞察或切换视角，会消耗账号额度 |
 | `flomo_save_insight_template` | 新建或修改自定义模板，修改官方模板的默认范围。只保存设置 |
-| `flomo_memory` | 只读 MAX 记忆档案。默认查状态，按需读画像、文档和碎片 |
 | `flomo_voice` | 对已有录音提交转写、查询进度，或整理已保存的转写原文。可能消耗额度，不写回笔记 |
 
 ### 查找和阅读
@@ -55,7 +54,7 @@
 - `flomo_review` 的 `walk` 从给定 `id` 或随机笔记出发，沿推荐最多走 3 步，不重复访问。`map` 读取[认知地图](https://help.flomoapp.com/advance/cognitive-map.html)快照和近期月份分布。每个主题按坐标估算至多 3 条邻近样例，标为 `nearest_peak_estimate`。地图不重新计算，精确统计请用 `flomo_stats`。
 - 详情和引用优先在线读取，网络中断时可退回本地记录。回收站正文从本地读取。附件只保存元数据和地址，不自动下载文件。修订、推荐、官方回顾列表和 AI 功能需要联网。
 
-语义搜索、相关笔记、漫步、认知地图和[洞察](https://help.flomoapp.com/ai/insight.html)通常需要 PRO 或 MAX。服务按账号返回的权益和设置检查，无需配置工具组。明确受限时返回 `pro_required`、`max_required` 或 `ai_disabled`，附简短操作提示。剩余次数以 flomo 实时结果为准。
+语义搜索、相关笔记、漫步、认知地图和[洞察](https://help.flomoapp.com/ai/insight.html)通常需要 PRO 或更高会员。服务按账号返回的权益和设置检查，无需配置工具组。明确需要 PRO 时返回 `pro_required`，AI 开关关闭时返回 `ai_disabled`，其他功能限制会附简短提示。剩余次数以 flomo 实时结果为准。
 
 ### 生成 AI 洞察
 
@@ -81,10 +80,9 @@
 - 用 `flomo_insights({"view":"templates"})` 查模板目录、默认范围、是否自定义及是否联网。`is_web_search: null` 表示未知。加数字 `template_id` 可读详情，包括服务端提供的提示词、主题和点赞数。
 - `flomo_save_insight_template` 会改变账号设置。`action: "create"` 要求 `title`、`desc`、`prompt`，默认范围为全部笔记。`action: "update"` 要求 `template_id` 和要修改的字段，官方模板只能改 `scope`。例如 `{"date_range":"recent_7_days","tag_range":"include","tags":["读书"]}`。`custom` 日期范围需要 `start_date` 和 `end_date`。保存后会回读，结果为 `unknown` 时请先核对模板。
 
-### 记忆和录音
+### 录音
 
-- `flomo_memory` 默认查询 [MAX 记忆档案](https://help.flomoapp.com/ai/memory.html)状态。按需传 `view: "profile"` 读用户画像，`context` 读记忆文档，`fragments` 分页读碎片。生成和更新请在 flomo 中手动进行。
-- 用 `flomo_get` 的 `transcript` 视图查看[录音](https://help.flomoapp.com/ai/aivoice.html)的 `file_id` 和已保存的转写原文。需要重新识别时，调用 `flomo_voice`，传 `action: "transcribe"` 和 `memo_id`，有多条录音时指定 `file_id`。再用 `action: "status"` 和返回的 `task_id` 查结果。`action: "polish"` 只整理附件中已有的原文。两种操作都只返回结果，不上传文件、不覆盖笔记或附件。
+用 `flomo_get` 的 `transcript` 视图查看[录音](https://help.flomoapp.com/ai/aivoice.html)的 `file_id` 和已保存的转写原文。需要重新识别时，调用 `flomo_voice`，传 `action: "transcribe"` 和 `memo_id`，有多条录音时指定 `file_id`。再用 `action: "status"` 和返回的 `task_id` 查结果。`action: "polish"` 只整理附件中已有的原文。两种操作都只返回结果，不上传文件、不覆盖笔记或附件。
 
 ### 创建和编辑
 
@@ -136,7 +134,7 @@ v2 有破坏性变更，重启 MCP 客户端并更新已有的工具调用。旧
 | `flomo_daily`、`flomo_random` | `flomo_review` 的 `daily` 或 `random` |
 | `flomo_insight` | 查询用 `flomo_insights`，生成用 `flomo_generate_insight`，用 `template_id`、`memo_id` 或 `related_to` 选择原有三种来源 |
 
-暂不提供删除、恢复、置顶或取消置顶、标签管理写入、附件上传和 flomo Agent 会话。需要这些功能时请用 flomo 网页端。
+暂不提供删除、恢复、置顶或取消置顶、标签管理写入和附件上传。需要这些功能时请用 flomo 网页端。
 
 ## 从源码运行
 

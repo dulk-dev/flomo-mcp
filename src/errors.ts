@@ -19,7 +19,7 @@ export class FlomoNotFoundError extends FlomoApiError {
 }
 
 export class FlomoFeatureError extends FlomoApiError {
-  constructor(readonly code: 'pro_required' | 'max_required' | 'ai_disabled' | 'ai_unavailable', message: string) {
+  constructor(readonly code: 'pro_required' | 'ai_disabled' | 'ai_unavailable', message: string) {
     super(message);
   }
 }
@@ -29,11 +29,12 @@ export function featureRejection(message: unknown): FlomoFeatureError | undefine
   if (/AI.{0,8}(?:已关闭|未开启|未启用|未开通|disabled)/i.test(message)) {
     return new FlomoFeatureError('ai_disabled', '请先在 flomo 设置中开启 AI 功能。');
   }
-  const tier = /(?:需要|仅[限对]?|开通|升级|权限|require|only).{0,12}\b(MAX|PRO)\b/i.exec(message)
-    ?? /\b(MAX|PRO)\b.{0,10}(?:会员|限定|专属|权益|only|required)/i.exec(message);
-  if (tier) return tier[1].toUpperCase() === 'MAX'
-    ? new FlomoFeatureError('max_required', '此功能需要 flomo MAX。')
-    : new FlomoFeatureError('pro_required', '此功能需要 flomo PRO 或更高会员。');
+  if (/(?:需要|仅[限对]?|开通|升级|权限|require|only).{0,12}\bPRO\b|\bPRO\b.{0,10}(?:会员|限定|专属|权益|only|required)/i.test(message)) {
+    return new FlomoFeatureError('pro_required', '此功能需要 flomo PRO 或更高会员。');
+  }
+  if (/(?:仅限|仅对|需要|升级|开通).{0,12}会员|会员(?:专属|权益不足|等级不足)/.test(message)) {
+    return new FlomoFeatureError('ai_unavailable', '当前账号无此功能的使用权限，请在 flomo 中核对会员权益。');
+  }
 }
 
 export class FlomoInsightError extends FlomoApiError {
