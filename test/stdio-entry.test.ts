@@ -52,6 +52,9 @@ describe('stdio 握手与工具调用', () => {
       'flomo_stats', 'flomo_status', 'flomo_tags', 'flomo_update', 'flomo_voice',
     ]);
     expect(tools.every(t => t.inputSchema.additionalProperties === false)).toBe(true);
+    expect(tools.filter(t => t.annotations?.readOnlyHint).map(t => t.name).sort()).toEqual([
+      'flomo_get', 'flomo_insights', 'flomo_review', 'flomo_search', 'flomo_stats', 'flomo_status', 'flomo_tags',
+    ]);
     expect((await client.callTool({ name: 'flomo_search', arguments: { typo: true } })).isError).toBe(true);
     expect(await call('search', { keyword: '原始' })).toMatchObject({
       items: [{ id: 'target', snippet: '原始笔记' }], cache: { complete: true, stale: false },

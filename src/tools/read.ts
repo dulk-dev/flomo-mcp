@@ -11,6 +11,7 @@ import { runTool, type ToolContext } from './result.js';
 
 export function registerReads(server: McpServer, ctx: ToolContext): void {
   const { client, store, sync } = ctx;
+  const readOnly = { readOnlyHint: true };
 
   async function local(query: () => object) {
     await sync.ready();
@@ -18,37 +19,40 @@ export function registerReads(server: McpServer, ctx: ToolContext): void {
   }
 
   server.registerTool('flomo_status', {
-    description: '查询账号、同步进度和数据完整性。',
-    inputSchema: z.object({}).strict(),
+    description: '账号与缓存同步状态。',
+    inputSchema: z.object({}).strict(), annotations: readOnly,
   }, async () => runTool(async () => store.snapshot(() => ({
     account_id: store.ownerId, cache: sync.status(), counts: store.read.counts(),
   }))));
 
   server.registerTool('flomo_search', {
-    description: '关键词和 has 条件均需命中，tag 含子标签，创建日含首尾。无词列最近。单传 question 在线 AI 搜索（PRO），用 cursor 续页。',
+    description: '本地默认列最近，条件取交集，含子标签和起止日，续页保留条件。PRO 在线语义搜索只传 question，续页只传 cursor，均可带 limit。',
     inputSchema: searchInput.extend({ question: z.string().trim().min(1).max(1000).optional() }),
+    annotations: readOnly,
   }, async args => runTool(async () => {
     if (args.question != null || args.cursor?.startsWith('ai.')) return semanticSearch(ctx, args);
     return local(() => store.read.search(args));
   }));
 
   server.registerTool('flomo_get', {
-    description: '批量读全文和版本。links 查双向引用，transcript 读录音原文。related 语义推荐（PRO）和 history 修订可翻页。',
-    inputSchema: getInput,
+    description: '默认全文和版本。links 双向引用，transcript 录音原文。仅 related（PRO 推荐）和 history 修订可分页。',
+    inputSchema: getInput, annotations: readOnly,
   }, async args => runTool(() => getMemos(ctx, args)));
 
   server.registerTool('flomo_tags', {
-    description: '按名称查标签与笔记数，留空取标签树。',
+    description: '分页列出标签路径和笔记数。',
     inputSchema: z.object({ keyword: z.string().optional(), page: z.number().int().positive().optional() }).strict(),
+    annotations: readOnly,
   }, async args => runTool(() => local(() => store.read.tags(args.keyword, args.page))));
 
   server.registerTool('flomo_stats', {
-    description: '按创建日统计笔记、字数与记录天数。创建日 YYYY-MM-DD，含首尾。',
-    inputSchema: statsInput,
+    description: '按创建日统计笔记、字数和记录天数。YYYY-MM-DD，分组可分页。',
+    inputSchema: statsInput, annotations: readOnly,
   }, async args => runTool(() => local(() => store.read.stats(args))));
 
   server.registerTool('flomo_review', {
-    description: '每日回顾、往年同日或随机抽取。PRO 可用 walk 沿推荐漫步（id 起点）、map 读认知地图。',
+    description: '每日、往年同日或随机回顾。PRO 漫步 walk 可带 id，认知地图 map 可带 page。',
+    annotations: readOnly,
     inputSchema: z.object({
       mode: z.enum(['daily', 'on_this_day', 'random', 'walk', 'map']),
       id: z.string().optional(), page: z.number().int().positive().optional(),

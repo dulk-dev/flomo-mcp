@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'zod/v4';
 import { FlomoArgumentError, FlomoInsightError, FlomoWriteUnknownError } from '../errors.js';
 import type { ApiParams } from '../flomo/client.js';
 import { fetchDetail, requireSlugArg } from '../flomo/memos.js';
@@ -9,18 +9,32 @@ import { ownedReceipt, requireFeature, verifyOwner, type ToolContext } from './r
 import { searchResults } from './semantic.js';
 
 const tag = z.string().trim().min(1);
-export const generateInput = z.object({
+// Publish the standard formats without repeating Zod's full date and UUID regexes in tools/list.
+const day = z.iso.date().meta({ pattern: undefined });
+const searchRef = z.guid().meta({ pattern: undefined });
+export const generateInput = z.strictObject({
   template_id: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   memo_id: z.string().optional(),
   related_to: z.string().optional(),
   exclude_same_tag: z.boolean().optional(),
-  search_ref: z.string().uuid().optional(),
+  search_ref: searchRef.optional(),
   origin_insight_id: z.string().optional(),
-  from: z.string().date().optional(),
-  to: z.string().date().optional(),
+  from: day.optional(),
+  to: day.optional(),
   tag: z.union([tag, z.array(tag).min(1)]).optional(),
   keyword: z.string().trim().min(1).optional(),
-}).strict();
+}).meta({
+  // Describe the source rules for clients. validate() also enforces them on direct calls.
+  if: { required: ['template_id'] },
+  then: {
+    properties: { memo_id: false, related_to: false },
+    not: { required: ['search_ref', 'origin_insight_id'] },
+  },
+  else: {
+    properties: { origin_insight_id: false },
+    oneOf: [{ required: ['memo_id'] }, { required: ['related_to'] }, { required: ['search_ref'] }],
+  },
+});
 type Input = z.infer<typeof generateInput>;
 
 export async function quota(ctx: ToolContext) {

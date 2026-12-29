@@ -102,7 +102,7 @@ async function voice(ctx: ToolContext, { action, memo_id, file_id: fileId, task_
 
 export function registerVoice(server: McpServer, ctx: ToolContext): void {
   server.registerTool('flomo_voice', {
-    description: '转写已有录音或整理已存原文，可能耗额度，不写回。传 memo_id，多段需 file_id。status 仅传 task_id。',
+    description: '转写录音或整理原文，可能耗额度，不写回。传 memo_id，多段加 file_id。status 只传 task_id。',
     inputSchema: schema, annotations: { readOnlyHint: false, idempotentHint: false },
   }, async args => runTool(() => voice(ctx, args)));
 }

@@ -38,11 +38,11 @@ async function readInsights(ctx: ToolContext, args: z.infer<typeof schema>) {
 
 export function registerInsights(server: McpServer, ctx: ToolContext): void {
   server.registerTool('flomo_insights', {
-    description: '只读洞察。默认历史，full 批读，chat_id 读原文与引用，task_id 查进度。templates 可带 template_id，perspectives 需 insight_id。',
+    description: '默认历史，full 批读。单传 chat_id 读原文和引用，单传 task_id 查进度。tasks 列任务，templates 可带 template_id，perspectives 需 insight_id。',
     inputSchema: schema, annotations: { readOnlyHint: true },
   }, async args => runTool(() => readInsights(ctx, args)));
   server.registerTool('flomo_generate_insight', {
-    description: 'PRO 生成洞察，耗额度。选 template_id（可筛选）、memo_id、related_to 或整组 search_ref。换视角传 origin_insight_id 和模板。勿重发，用 flomo_insights 查 task_id。',
+    description: 'PRO 生成洞察耗额度，勿重发。选 template_id（日期成对）、memo_id、related_to 或整组 search_ref（可带模板）。换视角用 origin_insight_id 加模板。',
     inputSchema: generateInput, annotations: { readOnlyHint: false, idempotentHint: false },
   }, async args => runTool(() => generateInsight(ctx, args)));
 }

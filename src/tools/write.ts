@@ -151,11 +151,11 @@ async function updateMemo(ctx: ToolContext, args: z.infer<typeof updateInput>) {
 
 export function registerWrites(server: McpServer, ctx: ToolContext): void {
   server.registerTool('flomo_create', {
-    description: '新建纯文本笔记，支持 #标签。quote 传要引用的笔记 ID。可回填东八区时间 YYYY-MM-DD HH:mm:ss。',
+    description: '新建纯文本，支持 #标签。quote 填引用笔记 ID。东八区 YYYY-MM-DD HH:mm:ss。',
     inputSchema: createInput,
   }, async args => runTool(() => createMemo(ctx, args)));
   server.registerTool('flomo_update', {
-    description: '先用 flomo_get 取版本。追加、替换或改创建时间，每次一项。replace 将覆盖正文和富文本格式。时间 YYYY-MM-DD HH:mm:ss（东八区）。',
+    description: '先用 flomo_get 取版本。replace 覆盖正文和富文本格式。东八区 YYYY-MM-DD HH:mm:ss。',
     inputSchema: updateInput,
   }, async args => runTool(() => updateMemo(ctx, args)));
 }

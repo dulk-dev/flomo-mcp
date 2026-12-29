@@ -1,6 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlomoClient } from '../src/flomo/client.js';
 import { v2 } from '../src/flomo/types.js';
@@ -41,7 +43,35 @@ describe('flomo_insights MCP 入口', () => {
     expect(input.additionalProperties).toBe(false);
     expect(tools[0].annotations?.readOnlyHint).toBe(true);
     expect(tools[1].annotations).toMatchObject({ readOnlyHint: false, idempotentHint: false });
-    expect(Object.keys(tools[1].inputSchema.properties ?? {})).toEqual(expect.arrayContaining(['template_id', 'memo_id', 'related_to', 'search_ref', 'origin_insight_id']));
+    const fields = tools[1].inputSchema.properties;
+    expect(fields?.search_ref).toEqual({ type: 'string', format: 'uuid' });
+    for (const name of ['from', 'to']) {
+      expect(fields?.[name]).toEqual({ type: 'string', format: 'date' });
+    }
+  });
+
+  it('工具定义与提交入口对全部 32 种来源组合的判断一致', async () => {
+    const { tools } = await client.listTools();
+    const generate = tools.find(t => t.name === 'flomo_generate_insight')!;
+    const validate = new AjvJsonSchemaValidator().getValidator(generate.inputSchema);
+    const fields = Object.entries({
+      template_id: 2, memo_id: 'memo', related_to: 'seed', search_ref: randomUUID(), origin_insight_id: 'report',
+    });
+    const allowed = [
+      'template_id', 'memo_id', 'related_to', 'search_ref', 'template_id+search_ref', 'template_id+origin_insight_id',
+    ];
+    // Stop valid submissions at the quota check, before fetching any notes or creating a task.
+    verify.mockResolvedValue({ id: '42', name: '', insightRemaining: 0 });
+    for (let mask = 0; mask < 2 ** fields.length; mask++) {
+      const args = Object.fromEntries(fields.filter((_, index) => mask & (1 << index)));
+      const source = Object.keys(args).join('+');
+      const valid = allowed.includes(source);
+      expect(validate(args).valid, source).toBe(valid);
+      const response = await submit(args);
+      expect(JSON.stringify(response.content), source).toContain(valid ? 'quota_exhausted' : 'invalid_argument');
+    }
+    expect(verify).toHaveBeenCalledTimes(allowed.length);
+    expect(apiCall).not.toHaveBeenCalled();
   });
 
   it('所有正常入口均只访问允许的读取接口', async () => {

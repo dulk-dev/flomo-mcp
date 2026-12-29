@@ -203,7 +203,7 @@ async function save(ctx: ToolContext, args: Change) {
 
 export function registerTemplateWrites(server: McpServer, ctx: ToolContext): void {
   server.registerTool('flomo_save_insight_template', {
-    description: 'PRO 保存模板，不生成洞察。create 需 title、desc、prompt，默认全部笔记。update 传 template_id 和改动，官方模板仅可改 scope。',
+    description: 'PRO 只存模板。create 需 title、desc、prompt，默认全部笔记。update 传 template_id 和改动，官方模板仅改 scope。',
     inputSchema: input, annotations: { readOnlyHint: false, idempotentHint: false },
   }, async args => runTool(() => save(ctx, args)));
 }
