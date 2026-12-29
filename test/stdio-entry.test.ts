@@ -99,4 +99,20 @@ describe('stdio 握手与工具调用', () => {
     expect(await call('search', {}, true)).toMatchObject({ code: 'auth_required' });
     expect(await call('status', {}, true)).toMatchObject({ code: 'auth_required' });
   }, 15_000);
+
+  it('PUT 已生效但回执丢失，增量为空也按原 ID 补读并恢复搜索', async () => {
+    const { call } = await connect();
+    await call('search');
+    const { items: [before] } = await call('get', { ids: ['target'] });
+    expect(await call('update', {
+      id: before.id, version: before.version, action: 'append', value: '补读后可见',
+    }, true)).toMatchObject({ status: 'unknown', retryable: false });
+    expect(await call('status')).toMatchObject({ cache: { pending: 1, complete: false, stale: true } });
+    expect(await call('search', { keyword: '补读后可见' })).toMatchObject({
+      items: [], cache: { pending: 1, complete: false, stale: true },
+    });
+    expect(await call('search', { keyword: '补读后可见' })).toMatchObject({
+      items: [{ id: 'target', snippet: '原始笔记 补读后可见' }], cache: { complete: true, stale: false },
+    });
+  }, 15_000);
 });

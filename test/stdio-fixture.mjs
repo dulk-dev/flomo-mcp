@@ -8,6 +8,7 @@ const notes = new Map([
   ['source', { ...base, slug: 'source', content: '<p>https://v.flomoapp.com/mine/?memo_id=target</p>' }],
 ]);
 const ok = data => Response.json({ code: 0, data });
+let delayedTarget;
 globalThis.fetch = async (input, init) => {
   const { pathname, searchParams } = new URL(input);
   if (init.headers.Authorization !== 'Bearer stdio-test-token') return new Response(null, { status: 401 });
@@ -31,8 +32,19 @@ globalThis.fetch = async (input, init) => {
     notes.get('created').content = JSON.parse(init.body).content;
     return ok({ slug: 'created' });
   }
+  if (pathname === '/api/v2/memo/target' && init.method === 'PUT') {
+    // Apply the edit, lose the receipt and serve the previous version on the first read.
+    delayedTarget = { ...notes.get('target') };
+    notes.get('target').content = JSON.parse(init.body).content;
+    throw new Error('connection closed');
+  }
   if (pathname.startsWith('/api/v1/memo/')) {
     const id = pathname.split('/').at(-1);
+    if (id === 'target' && delayedTarget) {
+      const previous = delayedTarget;
+      delayedTarget = undefined;
+      return ok(previous);
+    }
     const note = notes.get(id);
     if (id === 'reject') return new Response(null, { status: 401 });
     if (id === 'wrong') return ok({ ...notes.get('target'), slug: 'wrong', creator_id: 43 });

@@ -231,6 +231,7 @@ describe('flomo_update', () => {
     api.mockResolvedValueOnce(memo).mockResolvedValueOnce(receipt);
     expect(await update()).toMatchObject({ error: true, body: { status: 'unknown', retryable: false } });
     expect(api).toHaveBeenCalledTimes(2);
+    expect(store.invalidate).toHaveBeenCalledWith(edit.id, edit.version);
     expect(store.saveConfirmed).not.toHaveBeenCalled();
     expect(store.releaseWriteLock).toHaveBeenCalledWith('note1', 'lease');
   });

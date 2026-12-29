@@ -79,7 +79,7 @@ async function submit(ctx: ToolContext, url: string, payload: ApiParams, edit?: 
     const receipt = await client.apiCall(edit ? 'PUT' : 'POST', url, payload);
     id = receiptId(ctx, receipt, edit);
   } catch (error) {
-    if (error instanceof FlomoWriteUnknownError) markStale(ctx);
+    if (error instanceof FlomoWriteUnknownError) markStale(ctx, edit?.id, edit?.previous);
     throw error;
   }
 

@@ -1,8 +1,8 @@
-import { FlomoApiError, FlomoAuthError, FlomoNetworkError } from './errors.js';
+import { FlomoApiError, FlomoAuthError, FlomoNetworkError, FlomoNotFoundError } from './errors.js';
 import { getTz, type FlomoClient } from './flomo/client.js';
-import { fetchDetail, memoVersion, parseMemo, toEpochSeconds } from './flomo/memos.js';
+import { fetchDetail, parseMemo, toEpochSeconds } from './flomo/memos.js';
 import type { MemoStore } from './flomo/store.js';
-import { v1, type Memo } from './flomo/types.js';
+import { v1 } from './flomo/types.js';
 
 const FRESH_MS = 15 * 60_000;
 const RETRY_MS = 30_000;
@@ -45,6 +45,7 @@ export class MemoSync {
       stale: !state.complete || !!this.failure || Date.now() - state.synced_at >= FRESH_MS,
       synced_at: state.synced_at ? new Date(state.synced_at).toISOString() : null,
       syncing: this.store.syncing(),
+      pending: this.store.pendingCount() || undefined,
       error: this.failure instanceof FlomoNetworkError ? 'offline' : this.failure ? 'sync_failed' : undefined,
     };
   }
@@ -116,33 +117,25 @@ export class MemoSync {
           nextAt = timestamp;
           nextSlug = item.slug;
         }
-        const details: Memo[] = [];
         if (batch.length) {
           const next = `${nextAt}:${nextSlug}`;
           if (seen.has(next) || (nextAt === at && nextSlug === slug)) {
             throw new FlomoApiError('增量游标没有前进，保留未完成状态');
           }
           seen.add(`${at}:${slug}`);
-          // The cursor only has second precision. A later page can still contain the
-          // pre-edit version. Resolve ties online without changing the page cursor.
-          if (this.store.state().revision !== state.revision) return;
-          for (const [index, item] of batch.entries()) {
-            const local = this.store.read.memo(item.slug);
-            if (!item.deleted_at && local?.updated_at === item.updated_at && memoVersion(local) !== memoVersion(item)) {
-              batch[index] = await fetchDetail(this.client, this.store.ownerId, item.slug);
-              if (this.stopped) return;
-              this.client.assertAuthorized();
-            }
-          }
-        } else {
-          for (const pending of this.store.pending()) {
-            const memo = await fetchDetail(this.client, this.store.ownerId, pending.slug);
-            if (this.stopped) return;
-            this.client.assertAuthorized();
-            if (memoVersion(memo) !== pending.previous_version) details.push(memo);
-          }
         }
-        if (!this.store.commitPage(lease, state.revision, batch, nextAt, nextSlug, details)) return;
+        const checks = batch.length ? [] : this.store.pending();
+        for (const check of checks) {
+          try {
+            check.detail = await fetchDetail(this.client, this.store.ownerId, check.slug);
+          } catch (error) {
+            // A missing detail cannot resolve an ambiguous deletion.
+            if (!(error instanceof FlomoNotFoundError)) throw error;
+          }
+          if (this.stopped) return;
+          this.client.assertAuthorized();
+        }
+        if (!this.store.commitPage(lease, state.revision, batch, nextAt, nextSlug, checks)) return;
         if (!batch.length) return;
       }
     } finally {

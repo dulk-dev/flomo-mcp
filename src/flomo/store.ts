@@ -3,11 +3,11 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { FlomoAuthError } from '../errors.js';
-import { extractLinks, htmlToText } from './memos.js';
+import { extractLinks, htmlToText, memoVersion } from './memos.js';
 import { MemoQueries } from './queries.js';
 import type { Memo } from './types.js';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const LEASE_MS = 120_000;
 
 const schema = `
@@ -31,7 +31,7 @@ const schema = `
     deleted INTEGER NOT NULL, source TEXT NOT NULL, memo_from TEXT NOT NULL,
     payload TEXT NOT NULL, plain TEXT NOT NULL, searchable TEXT NOT NULL,
     characters INTEGER NOT NULL, has_url INTEGER NOT NULL,
-    has_image INTEGER NOT NULL, has_audio INTEGER NOT NULL
+    has_image INTEGER NOT NULL, has_audio INTEGER NOT NULL, confirmed INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX recent ON memos(deleted, created_at DESC, slug DESC);
   CREATE TABLE memo_tags (
@@ -53,9 +53,12 @@ export type SyncState = {
   synced_at: number;
 };
 
+type PendingRefresh = { slug: string; previous_version: string | null; detail?: Memo };
+
 export class MemoStore {
   private readonly db: DatabaseSync;
   private readonly upsert: StatementSync;
+  private readonly sameSecond: StatementSync;
   private readonly addTag: StatementSync;
   private readonly removeTags: StatementSync;
   private readonly addLink: StatementSync;
@@ -74,25 +77,31 @@ export class MemoStore {
         if (version === 0) {
           db.exec(schema);
           db.prepare('INSERT INTO state(id,owner) VALUES(1,?)').run(ownerId);
-          db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+        } else if (version === 1) {
+          // Older databases did not distinguish confirmed writes from feed entries.
+          db.exec('ALTER TABLE memos ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1');
         } else if (version !== SCHEMA_VERSION) {
           throw new Error('数据库版本不兼容，请升级 flomo-mcp');
         }
         if (db.prepare('SELECT owner FROM state WHERE id=1').get()?.owner !== ownerId) {
           throw new FlomoAuthError('缓存所属账号不符，已拒绝访问');
         }
+        if (version !== SCHEMA_VERSION) db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       });
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
       this.read = new MemoQueries(db, ownerId);
+      this.sameSecond = db.prepare('SELECT payload, confirmed FROM memos WHERE slug=? AND updated_at=?');
       this.upsert = db.prepare(`
         INSERT INTO memos(slug,created_at,updated_at,deleted,source,memo_from,
-          payload,plain,searchable,characters,has_url,has_image,has_audio)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+          payload,plain,searchable,characters,has_url,has_image,has_audio,confirmed)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(slug) DO UPDATE SET
           created_at=excluded.created_at, updated_at=excluded.updated_at, deleted=excluded.deleted,
           source=excluded.source, memo_from=excluded.memo_from, payload=excluded.payload,
           plain=excluded.plain, searchable=excluded.searchable, characters=excluded.characters,
-          has_url=excluded.has_url, has_image=excluded.has_image, has_audio=excluded.has_audio
+          has_url=excluded.has_url, has_image=excluded.has_image, has_audio=excluded.has_audio,
+          confirmed=CASE WHEN excluded.updated_at=memos.updated_at
+            THEN max(memos.confirmed,excluded.confirmed) ELSE excluded.confirmed END
         WHERE excluded.updated_at >= memos.updated_at`);
       this.removeTags = db.prepare('DELETE FROM memo_tags WHERE slug=?');
       this.addTag = db.prepare('INSERT INTO memo_tags VALUES(?,?,?)');
@@ -129,9 +138,22 @@ export class MemoStore {
     return this.db.prepare('SELECT revision, latest_at, latest_slug, complete, synced_at FROM state WHERE id=1').get() as SyncState;
   }
 
-  private put(memo: Memo): boolean {
+  private put(memo: Memo, source: 'feed' | 'detail'): boolean {
     if (memo.creator_id !== this.ownerId) throw new FlomoAuthError('笔记所属账号不符');
     const { slug, tags, files } = memo;
+    if (source === 'feed') {
+      const local = this.sameSecond.get(slug, memo.updated_at);
+      if (local) {
+        const incoming = memoVersion(memo);
+        if (memoVersion(JSON.parse(String(local.payload))) !== incoming) {
+          // The feed cannot order same-second edits, including deletions. Defer
+          // the decision to a detail read, preserving any pending edit's guard.
+          this.db.prepare('INSERT OR IGNORE INTO pending_refresh VALUES(?,?)')
+            .run(slug, local.confirmed ? incoming : null);
+          return false;
+        }
+      }
+    }
     const plain = htmlToText(memo.content);
     const { ids, hasUrl } = extractLinks(memo.content, plain);
     const row = this.upsert.run(
@@ -140,6 +162,7 @@ export class MemoStore {
       Array.from(plain.replace(/\s/gu, '')).length, Number(hasUrl),
       Number(files.some(f => f.type === 'image' || f.type === 'live_photo')),
       Number(files.some(f => f.type === 'recorded')),
+      Number(source === 'detail'),
     );
     if (!row.changes) return false;
 
@@ -159,7 +182,7 @@ export class MemoStore {
 
   saveConfirmed(memo: Memo): void {
     this.transaction(() => {
-      if (!this.put(memo)) throw new Error('本地已有更新的版本');
+      if (!this.put(memo, 'detail')) throw new Error('本地已有更新的版本');
       this.clearPending(memo.slug);
       this.markIncomplete();
     });
@@ -169,18 +192,29 @@ export class MemoStore {
     this.db.exec('UPDATE state SET complete=0, revision=revision+1 WHERE id=1');
   }
 
-  // A successful mutation may not be visible in the incremental feed yet.
+  // An uncertain or recently confirmed mutation may not be visible in the feed.
   // Persist only a target and the previous version, never a request to replay.
   invalidate(id?: string, previousVersion?: string): void {
     this.transaction(() => {
       this.markIncomplete();
-      if (id) this.db.prepare('INSERT OR REPLACE INTO pending_refresh VALUES(?,?)').run(id, previousVersion ?? null);
+      if (id) this.enqueue(id, previousVersion ?? null);
     });
   }
 
-  pending() {
-    return this.db.prepare('SELECT slug,previous_version FROM pending_refresh ORDER BY rowid LIMIT 5').all() as
-      { slug: string; previous_version: string | null }[];
+  private enqueue(id: string, previousVersion: string | null) {
+    this.db.prepare('INSERT OR REPLACE INTO pending_refresh VALUES(?,?)').run(id, previousVersion);
+  }
+
+  pending(): PendingRefresh[] {
+    return this.db.prepare('SELECT slug,previous_version FROM pending_refresh ORDER BY rowid LIMIT 5').all()
+      .map(row => ({
+        slug: String(row.slug),
+        previous_version: row.previous_version === null ? null : String(row.previous_version),
+      }));
+  }
+
+  pendingCount(): number {
+    return Number(this.db.prepare('SELECT count(*) AS n FROM pending_refresh').get()!.n);
   }
 
   private clearPending(id: string) {
@@ -232,15 +266,21 @@ export class MemoStore {
   }
 
   // Fetch outside the transaction. Reject the page if a write or another sync won the race.
-  commitPage(token: string, revision: number, batch: Memo[], at: number, slug: string, details: Memo[] = []): boolean {
+  commitPage(token: string, revision: number, batch: Memo[], at: number, slug: string, checks: PendingRefresh[] = []): boolean {
     return this.transaction(() => {
       const now = Date.now();
       if (!this.renew('sync', token) || this.state().revision !== revision) return false;
-      for (const memo of batch) this.put(memo);
-      for (const memo of details) {
-        if (this.put(memo)) this.clearPending(memo.slug);
+      for (const memo of batch) this.put(memo, 'feed');
+      for (const { slug: id, previous_version, detail } of checks) {
+        if (detail && memoVersion(detail) !== previous_version && this.put(detail, 'detail')) {
+          this.clearPending(id);
+        } else {
+          // Move unresolved checks behind the other IDs so a stale response
+          // cannot indefinitely block more recent edits.
+          this.enqueue(id, previous_version);
+        }
       }
-      const done = !batch.length && !this.pending().length;
+      const done = !batch.length && !this.pendingCount();
       this.db.prepare(`UPDATE state SET revision=revision+1, latest_at=?, latest_slug=?,
         complete=?, synced_at=CASE WHEN ? THEN ? ELSE synced_at END WHERE id=1`)
         .run(at, slug, Number(done), Number(done), now);
