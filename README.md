@@ -1,12 +1,12 @@
 # flomo-mcp
 
-供个人使用的本地 stdio MCP 服务。提供 9 个工具，支持中文检索、批量阅读、双向引用、创建与编辑笔记、统计和回顾。需要 Node.js 22.23.4 及以上，使用 Node 内置的 SQLite。
+供个人使用的本地 stdio MCP 服务。提供 10 个工具，支持中文检索、批量阅读、双向引用、创建与编辑笔记、统计、回顾和 AI 洞察。需要 Node.js 22.23.4 及以上，使用 Node 内置的 SQLite。
 
 这是非官方客户端，依赖 flomo 网页接口。接口行为、访问权限可能变化。凭据应使用网页访问凭据，不能假定[官方 MCP](https://help.flomoapp.com/advance/mcp/) 的个人令牌可以通用。
 
 ## 接入
 
-在 MCP 客户端的用户级配置中加入以下内容。v2 发布到 npm 后可使用这个示例。发布前请按下文从源码构建，使用 `node` 和 `dist/index.js` 的绝对路径。
+在 MCP 客户端的用户级配置中加入以下内容。主动生成洞察需要 2.1.0 及以上版本。若客户端固定使用 2.0.0，请升级后重启。也可以按下文从源码构建。
 
 ```json
 {
@@ -40,7 +40,17 @@
 | `flomo_create` | `content` 接受纯文本和 #标签，`quote` 指定要引用的笔记 ID，`created_at` 可回填时间 |
 | `flomo_update` | 传 `id`、`version`、`action`、`value`。每次追加、替换全文或修改创建时间中的一项 |
 | `flomo_review` | `daily` 为官方每日回顾，`on_this_day` 看往年同日，`random` 从本地随机抽取至多 3 条 |
-| `flomo_insights` | 只读洞察历史与模板，`chat_id` 读取单条全文，`view: "templates"` 列出模板 |
+| `flomo_insights` | 只读。默认列历史，`view` 可选 `quota` 或 `templates`，单传 `task_id` 查生成进度和结果，单传 `chat_id` 读原文 |
+| `flomo_generate_insight` | 按模板生成新的 flomo AI 洞察，会消耗账号额度 |
+
+### 生成 AI 洞察
+
+1. 用 `flomo_insights({"view":"quota"})` 查今日剩余次数 `insight_remaining`。为零或无法确认时停止。
+2. 用 `flomo_insights({"view":"templates"})` 选模板。历史目录包含上游提供的模板 ID、模板名和时间，定时任务可用这些字段避开近期选过的模板。
+3. 调用一次 `flomo_generate_insight`，传入模板的数字 `template_id`。不传筛选条件时沿用模板范围。也可以用 `from`、`to` 指定起止日期（同时传入，格式为 `YYYY-MM-DD`），用 `tag`、`keyword` 指定标签或关键词。提交前会再次核对账号和额度。
+4. 保存回执中的 `task_id`，用 `flomo_insights({"task_id":"返回的任务 ID"})` 查询。若状态为 `running`，稍后用同一 ID 再查。仅在 `completed` 后使用 `chat_id` 去重和归档，`content` 保留原文的空格与换行。
+
+请求超时或结果为 `unknown` 时不要重复生成。有任务 ID 就查进度，否则先核对历史。仅在明确返回 `insufficient_memos` 时才考虑扩大范围，重新提交前先核对额度。服务不会自动重试生成、写入笔记或向外部应用归档。
 
 ### 查找和阅读
 
@@ -97,9 +107,9 @@ v2 有破坏性变更，重启 MCP 客户端并更新已有的工具调用。旧
 | `flomo_new`、`flomo_edit` | `flomo_create`、`flomo_update`。编辑需要版本号 |
 | `flomo_tags`、`flomo_stats` | 工具名保留，参数及结果以新定义为准 |
 | `flomo_daily`、`flomo_random` | `flomo_review` 的 `daily` 或 `random` |
-| `flomo_insight` | `flomo_insights`，只读已有记录和模板 |
+| `flomo_insight` | 查询用 `flomo_insights`，按模板生成用 `flomo_generate_insight` |
 
-首版不提供删除、恢复、置顶或取消置顶、标签管理写入、附件上传、AI 搜索和生成洞察。需要这些功能时请用 flomo 网页端。
+暂不提供删除、恢复、置顶或取消置顶、标签管理写入、附件上传和 AI 搜索。需要这些功能时请用 flomo 网页端。
 
 ## 从源码运行
 

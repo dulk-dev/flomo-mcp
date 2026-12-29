@@ -6,19 +6,23 @@ import { FlomoClient } from '../src/flomo/client.js';
 import { v1 } from '../src/flomo/types.js';
 import { registerInsights } from '../src/tools/insight.js';
 import type { ToolContext } from '../src/tools/result.js';
+import { openStore } from './helpers.js';
 
 describe('flomo_insights MCP 入口', () => {
   let server: McpServer;
   let client: Client;
   const apiCall = vi.fn<FlomoClient['apiCall']>();
+  const verify = vi.fn<FlomoClient['verifyIdentity']>();
   const call = (args: Record<string, unknown>) => client.callTool({ name: 'flomo_insights', arguments: args });
+  const submit = (args: Record<string, unknown>) => client.callTool({ name: 'flomo_generate_insight', arguments: args });
 
   beforeEach(async () => {
     server = new McpServer({ name: 'insights-test-server', version: '0' });
     client = new Client({ name: 'insights-test-client', version: '0' });
     const flomo = new FlomoClient({ account: null, password: null, accessToken: null });
     flomo.apiCall = apiCall.mockReset();
-    registerInsights(server, { client: flomo } as ToolContext);
+    flomo.verifyIdentity = verify.mockReset().mockResolvedValue({ id: '42', name: '', insightRemaining: 1 });
+    registerInsights(server, { client: flomo, store: openStore() } as ToolContext);
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);
   });
@@ -28,13 +32,16 @@ describe('flomo_insights MCP 入口', () => {
     await server.close();
   });
 
-  it('只公开历史、模板和单条查询的三个参数', async () => {
+  it('查额度和进度仍是只读，生成必须独立调用', async () => {
     const { tools } = await client.listTools();
-    expect(tools.map(t => t.name)).toEqual(['flomo_insights']);
+    expect(tools.map(t => t.name)).toEqual(['flomo_insights', 'flomo_generate_insight']);
     const input = tools[0].inputSchema;
-    expect(Object.keys(input.properties ?? {}).sort()).toEqual(['chat_id', 'page', 'view']);
-    expect(input.properties?.view).toMatchObject({ enum: ['history', 'templates'] });
+    expect(Object.keys(input.properties ?? {}).sort()).toEqual(['chat_id', 'page', 'task_id', 'view']);
+    expect(input.properties?.view).toMatchObject({ enum: ['history', 'templates', 'quota'] });
     expect(input.additionalProperties).toBe(false);
+    expect(tools[0].annotations?.readOnlyHint).toBe(true);
+    expect(tools[1].annotations).toMatchObject({ readOnlyHint: false, idempotentHint: false });
+    expect(tools[1].inputSchema.required).toEqual(['template_id']);
   });
 
   it('所有正常入口均只访问允许的读取接口', async () => {
@@ -55,8 +62,38 @@ describe('flomo_insights MCP 入口', () => {
       { view: 'query' }, { view: 'generate' }, { full: true }, { keyword: '测试' },
       { page: -1 }, { page: 0 }, { page: 1.2 }, { page: '2' }, { page: 100_001 },
       { chat_id: '  ' }, { chat_id: '..' }, { chat_id: 'id', page: 1 }, { chat_id: 'id', view: 'templates' },
+      { task_id: '' }, { task_id: '..' }, { task_id: 'a/b' }, { task_id: 'foo', page: 1 },
+      { task_id: 'a', chat_id: 'b' }, { task_id: 'a', view: 'templates' },
+      { view: 'quota', page: 1 }, { view: 'quota', chat_id: 'id' }, { view: 'quota', task_id: 'id' },
     ]) {
       expect((await call(input)).isError, JSON.stringify(input)).toBe(true);
+    }
+    expect(apiCall).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('拒绝模糊和无效的生成范围，校验前不访问 flomo', async () => {
+    for (const input of [
+      {}, { template_id: 0 }, { template_id: 1.2 }, { template_id: -1 }, { template_id: true },
+      { template_id: 2, from: '2026-01-01' }, { template_id: 2, to: '2026-01-01' },
+      { template_id: 2, from: '2026-02-29', to: '2026-03-01' },
+      { template_id: 2, from: '2026-03-01', to: '2026-02-28' },
+      { template_id: 2, tag: '# ' }, { template_id: 2, keyword: '  ' }, { template_id: 2, page: 1 },
+    ]) {
+      expect((await submit(input)).isError, JSON.stringify(input)).toBe(true);
+    }
+    expect(apiCall).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('缺少额度、额度为零、账号变化均不得提交', async () => {
+    verify.mockResolvedValueOnce({ id: '42', name: '', insightRemaining: 0 })
+      .mockResolvedValueOnce({ id: '42', name: '', insightRemaining: null })
+      .mockResolvedValueOnce({ id: '43', name: '', insightRemaining: 5 });
+    for (const code of ['quota_exhausted', 'quota_unavailable', 'auth_required']) {
+      const r = await submit({ template_id: 4 });
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r.content)).toContain(code);
     }
     expect(apiCall).not.toHaveBeenCalled();
   });

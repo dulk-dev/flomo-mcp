@@ -4,7 +4,7 @@ import type { MemoStore } from '../flomo/store.js';
 import type { MemoSync } from '../sync.js';
 import {
   FlomoArgumentError, FlomoAuthError, FlomoEmptyError, FlomoError,
-  FlomoNetworkError, FlomoNotFoundError, FlomoWriteUnknownError,
+  FlomoInsightError, FlomoNetworkError, FlomoNotFoundError, FlomoWriteUnknownError,
 } from '../errors.js';
 
 export type ToolContext = {
@@ -12,6 +12,15 @@ export type ToolContext = {
   store: MemoStore;
   sync: MemoSync;
 };
+
+export async function verifyOwner({ client, store }: ToolContext) {
+  const user = await client.verifyIdentity();
+  if (user.id !== store.ownerId) {
+    client.invalidate();
+    throw new FlomoAuthError('账号已变更，请重新连接。');
+  }
+  return user;
+}
 
 function result(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data) }] };
@@ -25,6 +34,7 @@ export async function runTool(fn: () => Promise<unknown>): Promise<CallToolResul
       return { isError: true, ...result({ status: 'unknown', retryable: false, message: '无法确认写入结果，请先核对远端记录，勿重复提交。' }) };
     }
     const code = error instanceof FlomoAuthError ? 'auth_required'
+      : error instanceof FlomoInsightError ? error.code
       : error instanceof FlomoArgumentError ? 'invalid_argument'
       : error instanceof FlomoEmptyError || error instanceof FlomoNotFoundError ? 'not_found'
       : error instanceof FlomoNetworkError ? 'offline'

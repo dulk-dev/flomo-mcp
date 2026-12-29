@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   FlomoApiError, FlomoAuthError, FlomoNetworkError, FlomoNotFoundError, FlomoTimeoutError,
-  FlomoWriteUnknownError,
+  FlomoWriteUnknownError, insightRejection,
 } from '../errors.js';
 import { v1, v2, type FlomoCredentials } from './types.js';
 
@@ -66,7 +66,13 @@ function toQuery(params: Record<string, unknown>): string {
   return new URLSearchParams(rec).toString();
 }
 
-export type Identity = { id: string; name: string };
+export type Identity = { id: string; name: string; insightRemaining: number | null };
+
+function insightRemaining(raw: unknown): number | null {
+  const value = asObject(raw)?.remaining;
+  const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
 
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -131,6 +137,10 @@ async function request(method: string, url: string, extra: ApiParams, token?: st
   if (status === 404 || code === 404 || /not found|不存在|未找到/i.test(message)) {
     throw new FlomoNotFoundError('flomo 未找到该记录。');
   }
+  if (write && url === v2('/memo/insight/tasks') && (code === '-32' || typeof code === 'number')) {
+    const rejection = insightRejection(message, code);
+    if (rejection) throw rejection;
+  }
   if (response.ok && typeof code !== 'number') {
     if (write) throw unavailable(true);
     throw new FlomoApiError('flomo 响应缺少有效的状态码。');
@@ -182,7 +192,10 @@ export class FlomoClient {
         throw new FlomoAuthError('flomo 账号无法确认或已变更，请检查凭据并重启。');
       }
       this.session = { id, token };
-      return { id, name: typeof user?.name === 'string' ? user.name : '' };
+      return {
+        id, name: typeof user?.name === 'string' ? user.name : '',
+        insightRemaining: insightRemaining(user?.insight_remaining),
+      };
     } catch (error) {
       if (error instanceof FlomoNetworkError) this.checkRevocation();
       else this.invalidate();

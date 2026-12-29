@@ -29,7 +29,7 @@ describe('账号隔离', () => {
     expect(fetcher).not.toHaveBeenCalled();
 
     fetcher.mockResolvedValueOnce(identity());
-    expect(await client.verifyIdentity()).toEqual({ id: '12', name: 'mock' });
+    expect(await client.verifyIdentity()).toEqual({ id: '12', name: 'mock', insightRemaining: null });
     const [url, options] = fetcher.mock.calls[0];
     expect(String(url).split('?')[0]).toBe(v1('/user/me'));
     expect(new URL(String(url)).searchParams.get('supports_video')).toBe('1');

@@ -9,10 +9,12 @@ const notes = new Map([
 ]);
 const ok = data => Response.json({ code: 0, data });
 let delayedTarget;
+let submitted = false;
+let taskReads = 0;
 globalThis.fetch = async (input, init) => {
   const { pathname, searchParams } = new URL(input);
   if (init.headers.Authorization !== 'Bearer stdio-test-token') return new Response(null, { status: 401 });
-  if (pathname === '/api/v1/user/me') return ok({ id: 42 });
+  if (pathname === '/api/v1/user/me') return ok({ id: 42, insight_remaining: { remaining: submitted ? 0 : 1 } });
   if (pathname === '/api/v1/memo/updated/') {
     const last = searchParams.get('latest_slug');
     return ok(last ? [] : [...notes.values()]);
@@ -23,6 +25,17 @@ globalThis.fetch = async (input, init) => {
     return ok([{ old_value: '<p>之前</p>', new_value: '<p>现在</p>', created_at: base.updated_at }]);
   }
   if (pathname === '/api/v1/memo/insight/history') return ok([{ chat_id: 'test', title: '洞察', content: '测试' }]);
+  if (pathname === '/api/v2/memo/insight/tasks' && init.method === 'POST') {
+    if (submitted) throw new Error('duplicate submission');
+    submitted = true;
+    return ok({ task_id: 'task-6', status: 'running' });
+  }
+  if (submitted && pathname === '/api/v2/memo/insight/tasks/task-6' && init.method === 'GET'
+    && searchParams.get('mark_viewed') === 'false') {
+    return ok(++taskReads === 1 ? { task_id: 'task-6', status: 'running', content: '未完成' } : {
+      task_id: 'task-6', status: 'completed', template_id: 6, insight: { chat_id: 'chat-6', content: '  # 回顾\r\n\n' },
+    });
+  }
   if (pathname === '/api/v2/memo' && init.method === 'POST') {
     const { content } = JSON.parse(init.body);
     notes.set('created', { ...base, slug: 'created', content, tags: ['测试'] });

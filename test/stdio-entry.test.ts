@@ -43,11 +43,11 @@ describe('stdio 握手与工具调用', () => {
     expect(readFileSync(old, 'utf8')).toBe('{"access_token":"stdio-test-token"}');
   }, 15_000);
 
-  it('固定 9 个工具，查询、统计、引用、推荐、修订、回顾与洞察可直接调用', async () => {
+  it('固定 10 个工具，查询、统计、引用、推荐、修订、回顾与洞察可直接调用', async () => {
     const { root, client, call } = await connect();
     const { tools } = await client.listTools();
     expect(tools.map(t => t.name).sort()).toEqual([
-      'flomo_create', 'flomo_get', 'flomo_insights', 'flomo_review', 'flomo_search',
+      'flomo_create', 'flomo_generate_insight', 'flomo_get', 'flomo_insights', 'flomo_review', 'flomo_search',
       'flomo_stats', 'flomo_status', 'flomo_tags', 'flomo_update',
     ]);
     expect(tools.every(t => t.inputSchema.additionalProperties === false)).toBe(true);
@@ -74,6 +74,21 @@ describe('stdio 握手与工具调用', () => {
     });
     expect(await call('review', { mode: 'daily' })).toMatchObject({ items: [{ id: 'source' }], missing: ['missing'] });
     expect(await call('insights')).toMatchObject({ items: [{ chat_id: 'test', title: '洞察' }] });
+  }, 15_000);
+
+  it('查额度、提交一次、只读查询到完成，正文保留 Markdown 的首尾空白', async () => {
+    const { call } = await connect();
+    expect(await call('insights', { view: 'quota' })).toEqual({ insight_remaining: 1 });
+    const submission = await call('generate_insight', { template_id: 6, from: '2026-01-01', to: '2026-01-07' });
+    expect(submission).toMatchObject({ task_id: 'task-6', status: 'submitted' });
+    const query = { task_id: submission.task_id };
+    const pending = await call('insights', query);
+    expect(pending.status).toBe('running');
+    expect(pending).not.toHaveProperty('content');
+    expect(await call('insights', query)).toMatchObject({
+      ...query, status: 'completed', chat_id: 'chat-6', content: '  # 回顾\r\n\n', template_id: 6,
+    });
+    expect(await call('generate_insight', { template_id: 6 }, true)).toMatchObject({ code: 'quota_exhausted' });
   }, 15_000);
 
   it('创建引用后能立即搜索、读取版本并追加，旧版本重放被拒绝', async () => {

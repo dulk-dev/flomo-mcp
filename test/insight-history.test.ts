@@ -101,6 +101,16 @@ describe('洞察目录', () => {
 });
 
 describe('单条洞察全文', () => {
+  it('历史给出模板和来源供选题去重，全文保留首尾空白与换行', async () => {
+    const client = fixture();
+    const body = '  ## 回顾\r\n完整正文\n\n';
+    const meta = { template_id: 2, template_name: '回顾', source: 'query' };
+    const record = { ...rows[0], ...meta, content: body };
+    client.apiCall.mockResolvedValueOnce([record]).mockResolvedValueOnce(record);
+    expect(await readInsights(client, {})).toMatchObject({ items: [{ ...meta, preview: body.trim() }] });
+    expect(await readInsights(client, { chat_id: 'chat-0' })).toMatchObject({ ...meta, content: body });
+  });
+
   it.each([rows[0], { task: rows[0] }, { data: rows[0] }, { insight: rows[0] }])('兼容任务包装，读取时不标记已读', async response => {
     const client = fixture();
     client.apiCall.mockResolvedValue(response);

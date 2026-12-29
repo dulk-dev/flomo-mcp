@@ -4,16 +4,21 @@ import { FlomoApiError, FlomoArgumentError, FlomoEmptyError, FlomoNotFoundError 
 import type { FlomoClient } from '../flomo/client.js';
 import { asRecord, htmlToText } from '../flomo/memos.js';
 import { v1 } from '../flomo/types.js';
+import { generateInput, generateInsight, quota, readInsightTask } from './insight-task.js';
 import { runTool, type ToolContext } from './result.js';
 
 const PAGE_SIZE = 10;
 const MAX_PAGE = 100_000;
 const LOOKUP_PAGES = 15;
-const schema = z.object({
+const catalog = z.object({
   view: z.enum(['history', 'templates']).optional(),
   chat_id: z.string().optional(),
   page: z.number().int().positive().optional(),
 }).strict();
+const schema = catalog.extend({
+  view: z.enum(['history', 'templates', 'quota']).optional(),
+  task_id: z.string().optional(),
+});
 type Reader = Pick<FlomoClient, 'apiCall'>;
 
 function preview(value: unknown, length = 100): string {
@@ -35,7 +40,11 @@ function insight(raw: unknown) {
     task_id: String(rec.task_id ?? rec.id ?? id),
     title: String(rec.formatted_title ?? rec.title ?? ''),
     created_at: String(rec.created_at ?? '').slice(0, 32),
-    content: content?.trim() ?? '',
+    template_id: rec.template_id,
+    template_name: rec.template_name ?? rec.template_title,
+    source: rec.source,
+    memo_slug: rec.memo_slug,
+    content: content ?? '',
   };
 }
 
@@ -111,7 +120,7 @@ async function templates(client: Reader, page: number) {
   return localPage(rows, page);
 }
 
-export async function readInsights(client: Reader, args: z.infer<typeof schema>) {
+export async function readInsights(client: Reader, args: z.infer<typeof catalog>) {
   if (args.chat_id != null) {
     const id = args.chat_id.trim();
     if (!id || id.length > 256 || id === '.' || id === '..') throw new FlomoArgumentError('无效的 chat_id');
@@ -132,16 +141,39 @@ export async function readInsights(client: Reader, args: z.infer<typeof schema>)
   const result = rows.length > PAGE_SIZE ? localPage(rows, page) : pageResult(rows, page, total, more);
   return {
     ...result,
-    items: result.items.map(insight).map(({ chat_id, title, created_at, content }) => ({
-      chat_id, title: preview(title, 80), created_at, preview: preview(content),
-    })),
+    items: result.items.map(row => {
+      const { chat_id, title, created_at, content, template_id, template_name, source } = insight(row);
+      const task = asRecord(row)?.task_id;
+      return {
+        chat_id, task_id: task ? String(task) : undefined, title: preview(title, 80), created_at,
+        preview: preview(content), template_id, template_name, source,
+      };
+    }),
   };
 }
 
 export function registerInsights(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'flomo_insights',
-    { description: '只读洞察历史或模板。按 chat_id 读洞察全文。', inputSchema: schema },
-    async args => runTool(() => readInsights(ctx.client, args)),
+    {
+      description: '只读洞察历史、模板或今日剩余额度。单传 chat_id 读全文，单传 task_id 查生成进度和原文。',
+      inputSchema: schema, annotations: { readOnlyHint: true },
+    },
+    async args => runTool(async () => {
+      const { view, task_id, chat_id, page } = args;
+      if (view === 'quota' || task_id != null) {
+        if (Object.keys(args).length !== 1) throw new FlomoArgumentError('额度或任务查询不能与其他参数合用');
+        return task_id != null ? readInsightTask(ctx.client, task_id) : quota(ctx);
+      }
+      return readInsights(ctx.client, { view, chat_id, page });
+    }),
+  );
+  server.registerTool(
+    'flomo_generate_insight',
+    {
+      description: '按模板生成 flomo AI 洞察，消耗额度。可指定日期范围（from、to 同传）、标签或关键词。只提交一次，用 flomo_insights 查 task_id。',
+      inputSchema: generateInput, annotations: { readOnlyHint: false, idempotentHint: false },
+    },
+    async args => runTool(() => generateInsight(ctx, args)),
   );
 }

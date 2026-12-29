@@ -1,12 +1,12 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { FlomoApiError, FlomoArgumentError, FlomoAuthError, FlomoWriteUnknownError } from '../errors.js';
+import { FlomoApiError, FlomoArgumentError, FlomoWriteUnknownError } from '../errors.js';
 import { getTz, type ApiParams } from '../flomo/client.js';
 import {
   asRecord, fetchDetail, memoUrl, memoVersion, nowEpoch, parseDateArg, requireSlugArg, textToHtml, toEpochSeconds,
 } from '../flomo/memos.js';
 import { v1, v2, type Memo } from '../flomo/types.js';
-import { runTool, type ToolContext } from './result.js';
+import { runTool, verifyOwner, type ToolContext } from './result.js';
 
 const createInput = z.object({
   content: z.string().min(1),
@@ -20,14 +20,6 @@ const updateInput = z.object({
   action: z.enum(['append', 'replace', 'set_created_at']),
   value: z.string().min(1),
 }).strict();
-
-async function verifyOwner({ client, store }: ToolContext) {
-  const user = await client.verifyIdentity();
-  if (user.id !== store.ownerId) {
-    client.invalidate();
-    throw new FlomoAuthError('账号已变更，请重新连接。');
-  }
-}
 
 async function activeDetail({ client, store }: ToolContext, id: string) {
   const memo = await fetchDetail(client, store.ownerId, id);
