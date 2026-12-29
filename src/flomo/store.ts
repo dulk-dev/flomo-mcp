@@ -253,6 +253,18 @@ export class MemoStore {
     this.release('edit:' + slug, token);
   }
 
+  tryInsightLock(): string | null {
+    return this.acquire('insight');
+  }
+
+  renewInsightLock(token: string): boolean {
+    return this.renew('insight', token);
+  }
+
+  releaseInsightLock(token: string): void {
+    this.release('insight', token);
+  }
+
   trySync(): string | null {
     return this.acquire('sync');
   }

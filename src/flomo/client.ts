@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   FlomoApiError, FlomoAuthError, FlomoNetworkError, FlomoNotFoundError, FlomoTimeoutError,
-  FlomoWriteUnknownError,
+  FlomoWriteUnknownError, featureRejection, insightRejection,
 } from '../errors.js';
 import { v1, v2, type FlomoCredentials } from './types.js';
 
@@ -66,7 +66,38 @@ function toQuery(params: Record<string, unknown>): string {
   return new URLSearchParams(rec).toString();
 }
 
-export type Identity = { id: string; name: string };
+export type Identity = {
+  id: string; name: string; insightRemaining: number | null;
+  singleTrial?: number; hasPro?: boolean; aiEnabled?: boolean; relatedEnabled?: boolean;
+};
+
+function expiryTime(date: unknown) {
+  return typeof date === 'string' ? Date.parse(date.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2+08:00')) : NaN;
+}
+
+function benefits(user: Record<string, unknown>) {
+  // Leave unknown tiers to the server. An explicitly disabled AI setting takes precedence.
+  const result: Omit<Identity, 'id' | 'name' | 'insightRemaining'> = {};
+  if (user.pro_type === 'free') result.hasPro = false;
+  if (user.pro_type === 'pro') {
+    const expires = expiryTime(user.pro_expired_at);
+    if (Number.isFinite(expires)) result.hasPro = expires > Date.now();
+  }
+  const settings = Array.isArray(user.user_settings) ? user.user_settings : [];
+  const setting = settings.find(s => Number(s?.type) === 1014);
+  if (setting?.value != null) result.aiEnabled = String(setting.value) === '1';
+  const related = settings.find(s => Number(s?.type) === 1006);
+  if (related?.value != null) result.relatedEnabled = String(related.value) === '1';
+  const trial = insightRemaining(asObject(user.insight_remaining)?.single_memo_trial_info);
+  if (trial != null) result.singleTrial = trial;
+  return result;
+}
+
+function insightRemaining(raw: unknown): number | null {
+  const value = asObject(raw)?.remaining;
+  const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
 
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -80,35 +111,41 @@ function unavailable(write: boolean, timedOut = false): FlomoNetworkError | Flom
   return new FlomoNetworkError('flomo 暂时不可用，请稍后重试。');
 }
 
-async function request(method: string, url: string, extra: ApiParams, token?: string): Promise<unknown> {
+async function request(method: string, url: string, extra: ApiParams, token?: string, rawBody?: string): Promise<unknown> {
   if (!url.startsWith(v1('/')) && !url.startsWith(v2('/'))) {
     throw new FlomoApiError('无效的 flomo API 地址。');
   }
 
   const sendBody = method !== 'GET';
-  const write = sendBody && !!token;
+  const search = method === 'POST' && url === v1('/search');
+  const voice = method === 'POST' && (url === v1('/voice/file/submit') || url === v1('/recorded/polish/'));
+  const write = sendBody && !!token && !search;
   const params = prepareParams(extra);
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(search ? 45_000 : voice ? 55_000 : REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(sendBody ? url : `${url}?${toQuery(params)}`, {
+    response = await fetch(sendBody && rawBody == null ? url : `${url}?${toQuery(params)}`, {
       method,
       signal,
       redirect: 'manual',
       headers: {
-        Accept: 'application/json',
+        Accept: search ? 'text/event-stream' : 'application/json',
         ...(token && { Authorization: `Bearer ${token}` }),
-        ...(sendBody && { 'Content-Type': 'application/json' }),
+        ...(sendBody && { 'Content-Type': voice ? 'application/x-www-form-urlencoded' : 'application/json' }),
       },
-      ...(sendBody && { body: JSON.stringify(params) }),
+      ...(sendBody && { body: voice ? toQuery(params) : rawBody ?? JSON.stringify(params) }),
     });
   } catch {
     throw unavailable(write, signal.aborted);
   }
 
   const { status } = response;
-  if (status === 401 || status === 403 || (status >= 300 && status < 400)) {
+  if (status === 401 || (status >= 300 && status < 400)) {
     throw new FlomoAuthError('flomo 身份验证失败，请检查凭据并重启。');
+  }
+  if (search && response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
+    if (!response.body) throw unavailable(false);
+    return response.body;
   }
 
   let body: unknown;
@@ -119,17 +156,28 @@ async function request(method: string, url: string, extra: ApiParams, token?: st
   }
   const result = asObject(body);
   const code = result?.code;
-  if (response.ok && code === 0) return result?.data;
+  if (response.ok && code === 0 && !search) return result?.data;
 
   // Never forward upstream error text, which may echo a secret or private input.
   const message = typeof result?.message === 'string' ? result.message : '';
-  if (code === 401 || code === 403 || code === '401' || code === '403' || isAuthMessage(message)) {
+  if (code === -11 || code === -10 || code === '-11' || code === '-10' || code === 401 || code === '401') {
+    throw new FlomoAuthError('flomo 登录态失效，请检查凭据并重启。');
+  }
+  if (token && status < 500 && url !== v1('/user/me')) {
+    const rejection = featureRejection(message);
+    if (rejection) throw rejection;
+  }
+  if (status === 403 || code === 403 || code === '403' || isAuthMessage(message)) {
     throw new FlomoAuthError('flomo 登录态失效或权限不足，请检查凭据并重启。');
   }
   if (status === 408 || status >= 500 || (!write && status === 429)) throw unavailable(write);
   if (!token) throw new FlomoAuthError('flomo 登录被拒，请检查账号和密码或使用 FLOMO_ACCESS_TOKEN。');
   if (status === 404 || code === 404 || /not found|不存在|未找到/i.test(message)) {
     throw new FlomoNotFoundError('flomo 未找到该记录。');
+  }
+  if (write && url === v2('/memo/insight/tasks') && (code === '-32' || typeof code === 'number')) {
+    const rejection = insightRejection(message, code);
+    if (rejection) throw rejection;
   }
   if (response.ok && typeof code !== 'number') {
     if (write) throw unavailable(true);
@@ -178,11 +226,15 @@ export class FlomoClient {
       this.checkRevocation();
       const raw = user?.id;
       const id = typeof raw === 'string' || Number.isSafeInteger(raw) ? String(raw) : '';
-      if (!/^[1-9]\d*$/.test(id) || (this.session && this.session.id !== id)) {
+      if (!user || !/^[1-9]\d*$/.test(id) || (this.session && this.session.id !== id)) {
         throw new FlomoAuthError('flomo 账号无法确认或已变更，请检查凭据并重启。');
       }
       this.session = { id, token };
-      return { id, name: typeof user?.name === 'string' ? user.name : '' };
+      return {
+        id, name: typeof user?.name === 'string' ? user.name : '',
+        insightRemaining: insightRemaining(user?.insight_remaining),
+        ...benefits(user),
+      };
     } catch (error) {
       if (error instanceof FlomoNetworkError) this.checkRevocation();
       else this.invalidate();
@@ -200,6 +252,30 @@ export class FlomoClient {
     } catch (error) {
       if (error instanceof FlomoAuthError) this.invalidate();
       if (error instanceof FlomoNetworkError) this.checkRevocation();
+      throw error;
+    }
+  }
+
+  async searchStream(question: string): Promise<ReadableStream<Uint8Array>> {
+    const stream = await this.apiCall('POST', v1('/search'), { query: question });
+    if (!(stream instanceof ReadableStream)) throw new FlomoApiError('未收到语义搜索事件流。');
+    return stream;
+  }
+
+  async saveInsightTemplate(payload: Record<string, unknown>, templateId?: number, scopeOnly = false): Promise<unknown> {
+    if ((templateId == null && scopeOnly) || (templateId != null && (!Number.isSafeInteger(templateId) || templateId < 1))) {
+      throw new FlomoApiError('无效的洞察模板 ID。');
+    }
+    const method = templateId == null ? 'POST' : 'PUT';
+    const path = templateId == null ? '' : '/' + templateId + (scopeOnly ? '/scope' : '');
+    const url = v2('/memo/insight/templates' + path);
+    // Template settings use a nested JSON body. The query authenticates its exact serialized bytes.
+    const body = JSON.stringify(payload);
+    const request_hash = createHash('sha256').update([method, new URL(url).pathname, body].join('\n')).digest('hex');
+    try {
+      return await request(method, url, { request_hash }, this.authorizedToken(), body);
+    } catch (error) {
+      if (error instanceof FlomoAuthError) this.invalidate();
       throw error;
     }
   }

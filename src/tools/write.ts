@@ -1,12 +1,12 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { FlomoApiError, FlomoArgumentError, FlomoAuthError, FlomoWriteUnknownError } from '../errors.js';
+import { FlomoApiError, FlomoArgumentError, FlomoWriteUnknownError } from '../errors.js';
 import { getTz, type ApiParams } from '../flomo/client.js';
 import {
   asRecord, fetchDetail, memoUrl, memoVersion, nowEpoch, parseDateArg, requireSlugArg, textToHtml, toEpochSeconds,
 } from '../flomo/memos.js';
 import { v1, v2, type Memo } from '../flomo/types.js';
-import { runTool, type ToolContext } from './result.js';
+import { runTool, verifyOwner, type ToolContext } from './result.js';
 
 const createInput = z.object({
   content: z.string().min(1),
@@ -20,14 +20,6 @@ const updateInput = z.object({
   action: z.enum(['append', 'replace', 'set_created_at']),
   value: z.string().min(1),
 }).strict();
-
-async function verifyOwner({ client, store }: ToolContext) {
-  const user = await client.verifyIdentity();
-  if (user.id !== store.ownerId) {
-    client.invalidate();
-    throw new FlomoAuthError('账号已变更，请重新连接。');
-  }
-}
 
 async function activeDetail({ client, store }: ToolContext, id: string) {
   const memo = await fetchDetail(client, store.ownerId, id);
@@ -159,11 +151,11 @@ async function updateMemo(ctx: ToolContext, args: z.infer<typeof updateInput>) {
 
 export function registerWrites(server: McpServer, ctx: ToolContext): void {
   server.registerTool('flomo_create', {
-    description: '新建纯文本笔记，支持 #标签。quote 传要引用的笔记 ID。可回填东八区时间 YYYY-MM-DD HH:mm:ss。',
+    description: '新建纯文本，支持 #标签。quote 填引用笔记 ID。东八区 YYYY-MM-DD HH:mm:ss。',
     inputSchema: createInput,
   }, async args => runTool(() => createMemo(ctx, args)));
   server.registerTool('flomo_update', {
-    description: '先用 flomo_get 取版本。追加、替换或改创建时间，每次一项。replace 将覆盖正文和富文本格式。时间 YYYY-MM-DD HH:mm:ss（东八区）。',
+    description: '先用 flomo_get 取版本。replace 覆盖正文和富文本格式。东八区 YYYY-MM-DD HH:mm:ss。',
     inputSchema: updateInput,
   }, async args => runTool(() => updateMemo(ctx, args)));
 }

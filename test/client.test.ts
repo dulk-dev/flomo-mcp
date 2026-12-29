@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FlomoApiError, FlomoAuthError, FlomoNetworkError, FlomoNotFoundError,
@@ -29,7 +30,7 @@ describe('账号隔离', () => {
     expect(fetcher).not.toHaveBeenCalled();
 
     fetcher.mockResolvedValueOnce(identity());
-    expect(await client.verifyIdentity()).toEqual({ id: '12', name: 'mock' });
+    expect(await client.verifyIdentity()).toEqual({ id: '12', name: 'mock', insightRemaining: null });
     const [url, options] = fetcher.mock.calls[0];
     expect(String(url).split('?')[0]).toBe(v1('/user/me'));
     expect(new URL(String(url)).searchParams.get('supports_video')).toBe('1');
@@ -108,6 +109,81 @@ describe('账号隔离', () => {
     client.invalidate();
     await expect(pending).rejects.toThrow(FlomoAuthError);
     expect(() => client.assertAuthorized()).toThrow(FlomoAuthError);
+  });
+});
+
+describe('AI 权益与传输', () => {
+  const future = '2099-01-01 00:00:00';
+  const past = '2020-01-01 00:00:00';
+  it.each([
+    [{ pro_type: 'free' }, false],
+    [{ pro_type: 'pro', pro_expired_at: future }, true],
+    [{ pro_type: 'pro', pro_expired_at: past }, false],
+    [{ pro_type: 'pro', pro_expired_at: 'invalid' }, undefined],
+    [{ pro_type: 'unknown', pro_expired_at: past }, undefined],
+  ])('识别有效期、开关和独立试用额度 %j', async (tier, expected) => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(success({
+      id: 12, ...tier, user_settings: [{ type: '1014', value: '1' }, { type: 1006, value: 0 }],
+      insight_remaining: { remaining: '0', single_memo_trial_info: { remaining: 1 } },
+    }));
+    const user = await client.verifyIdentity();
+    expect(user.hasPro).toBe(expected);
+    expect(user).toMatchObject({ aiEnabled: true, relatedEnabled: false, insightRemaining: 0, singleTrial: 1 });
+  });
+
+  it.each([
+    ['请升级至更高等级会员', 'ai_unavailable'], ['仅 PRO 用户可用', 'pro_required'], ['AI 功能已关闭', 'ai_disabled'],
+  ])('明确的权益拒绝不会让整个账号失效 %s', async (message, code) => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(identity())
+      .mockResolvedValueOnce(Response.json({ code: 403, message: message + ' secret' }, { status: 403 }))
+      .mockResolvedValueOnce(success([]));
+    await client.verifyIdentity();
+    await expect(client.searchStream('私密')).rejects.toMatchObject({ code, message: expect.not.stringContaining('secret') });
+    await expect(client.apiCall('GET', v1('/memo/updated/'))).resolves.toEqual([]);
+  });
+
+  it.each([-10, -11, '-10', '-11'])('登录失效优先于权限提示 %s', async code => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(identity()).mockResolvedValueOnce(Response.json({ code, message: '仅限 PRO 会员' }));
+    await client.verifyIdentity();
+    await expect(client.searchStream('私密')).rejects.toThrow(FlomoAuthError);
+    expect(() => client.assertAuthorized()).toThrow(FlomoAuthError);
+  });
+
+  it('搜索网络失败按读取错误返回，语音提交使用表单，回执丢失不会重发', async () => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(identity()).mockRejectedValue(new TypeError('断开'));
+    await client.verifyIdentity();
+    await expect(client.searchStream('私密')).rejects.toThrow(FlomoNetworkError);
+    const params = { file_id: '7', file_url: 'https://example.org/audio?a=1&b=2' };
+    await expect(client.apiCall('POST', v1('/voice/file/submit'), params)).rejects.toThrow(FlomoWriteUnknownError);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    const [url, options] = fetcher.mock.calls[2];
+    expect(url).toBe(v1('/voice/file/submit'));
+    expect(options?.headers).toMatchObject({ 'Content-Type': 'application/x-www-form-urlencoded' });
+    expect(Object.fromEntries(new URLSearchParams(String(options?.body)))).toMatchObject({ ...params, sign: expect.any(String) });
+  });
+
+  it.each([
+    [undefined, false, 'POST', ''], [8, false, 'PUT', '/8'], [9, true, 'PUT', '/9/scope'],
+  ] as const)('模板 JSON 与请求路径一致，正文不进入查询串 %s %s', async (id, onlyScope, method, suffix) => {
+    const { client, fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(identity()).mockResolvedValueOnce(success({ id: id ?? 7 }));
+    await client.verifyIdentity();
+    const scope = { tags: ['读书', '项目'], tag_range: 'include', date_range: 'all' };
+    const payload = onlyScope ? scope : { title: '标题', prompt: '私密\n  ', scope };
+    await client.saveInsightTemplate(payload, id, onlyScope);
+    const [url, options] = fetcher.mock.calls[1];
+    const { pathname, searchParams } = new URL(String(url));
+    expect(pathname).toBe('/api/v2/memo/insight/templates' + suffix);
+    expect(options).toMatchObject({ method, body: JSON.stringify(payload), headers: { 'Content-Type': 'application/json' } });
+    const expected = createHash('sha256').update([method, pathname, JSON.stringify(payload)].join('\n')).digest('hex');
+    expect(searchParams.get('request_hash')).toBe(expected);
+    expect(searchParams.has('sign')).toBe(true);
+    expect([...searchParams.keys()]).not.toContain('prompt');
+    expect(decodeURIComponent(String(url))).not.toMatch(/私密|读书|secret/);
   });
 });
 
