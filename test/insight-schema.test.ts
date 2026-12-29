@@ -1,67 +1,63 @@
-import { describe, expect, it } from 'vitest';
-import {
-  insightInputSchema,
-  insightToolSchema,
-  isGeneratingInsightMode,
-  isReadonlyInsightMode,
-} from '../src/tools/insight.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FlomoClient } from '../src/flomo/client.js';
+import { v1 } from '../src/flomo/types.js';
+import { registerInsights } from '../src/tools/insight.js';
+import type { ToolContext } from '../src/tools/result.js';
 
-describe('flomo_insight mode 校验', () => {
-  it('history / templates 是只读，不要求 slug 或 template_id', () => {
-    expect(insightInputSchema.parse({ mode: 'history' }).mode).toBe('history');
-    expect(insightInputSchema.parse({ mode: 'history', limit: 5, full: true }).mode).toBe('history');
-    expect(insightInputSchema.parse({
-      mode: 'history',
-      page: 2,
-      from: '2025-06-01',
-      to: '2025-08-31',
-      chat_id: 'chat-1',
-      source: 'query',
-    }).mode).toBe('history');
-    expect(insightInputSchema.parse({ mode: 'templates' }).mode).toBe('templates');
-    expect(isReadonlyInsightMode('history')).toBe(true);
-    expect(isReadonlyInsightMode('templates')).toBe(true);
-    expect(isGeneratingInsightMode('history')).toBe(false);
-    expect(isGeneratingInsightMode('templates')).toBe(false);
+describe('flomo_insights MCP 入口', () => {
+  let server: McpServer;
+  let client: Client;
+  const apiCall = vi.fn<FlomoClient['apiCall']>();
+  const call = (args: Record<string, unknown>) => client.callTool({ name: 'flomo_insights', arguments: args });
+
+  beforeEach(async () => {
+    server = new McpServer({ name: 'insights-test-server', version: '0' });
+    client = new Client({ name: 'insights-test-client', version: '0' });
+    const flomo = new FlomoClient({ account: null, password: null, accessToken: null });
+    flomo.apiCall = apiCall.mockReset();
+    registerInsights(server, { client: flomo } as ToolContext);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
   });
 
-  it('memo / query / related 是生成模式，会耗每日额度', () => {
-    for (const mode of ['memo', 'query', 'related'] as const) {
-      expect(isGeneratingInsightMode(mode)).toBe(true);
-      expect(isReadonlyInsightMode(mode)).toBe(false);
+  afterEach(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  it('只公开历史、模板和单条查询的三个参数', async () => {
+    const { tools } = await client.listTools();
+    expect(tools.map(t => t.name)).toEqual(['flomo_insights']);
+    const input = tools[0].inputSchema;
+    expect(Object.keys(input.properties ?? {}).sort()).toEqual(['chat_id', 'page', 'view']);
+    expect(input.properties?.view).toMatchObject({ enum: ['history', 'templates'] });
+    expect(input.additionalProperties).toBe(false);
+  });
+
+  it('所有正常入口均只访问允许的读取接口', async () => {
+    apiCall.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce({ chat_id: '42', content: '全文' });
+    for (const input of [{}, { view: 'templates' }, { view: 'history', chat_id: '42' }]) {
+      expect((await call(input)).isError).toBeFalsy();
     }
+    expect(apiCall.mock.calls).toEqual([
+      ['GET', v1('/memo/insight/history'), { page: 1, page_size: 10 }],
+      ['GET', v1('/memo/insight/templates/with_category')],
+      ['GET', v1('/memo/insight/tasks/42'), { mark_viewed: 0 }],
+    ]);
   });
 
-  it('memo 必须有 slug', () => {
-    expect(insightInputSchema.parse({ mode: 'memo', slug: 'abcd' }).mode).toBe('memo');
-    expect(insightInputSchema.safeParse({ mode: 'memo' }).success).toBe(false);
-  });
-
-  it('query 必须有 template_id', () => {
-    expect(insightInputSchema.parse({ mode: 'query', template_id: '9' }).mode).toBe('query');
-    expect(insightInputSchema.safeParse({ mode: 'query' }).success).toBe(false);
-  });
-
-  it('related 必须有 slug', () => {
-    expect(insightInputSchema.parse({ mode: 'related', slug: 'abcd' }).mode).toBe('related');
-    expect(insightInputSchema.safeParse({ mode: 'related' }).success).toBe(false);
-  });
-
-  it('对外 JSON Schema 必须带上 mode，不能是空 object', () => {
-    const shape = insightToolSchema.shape;
-    expect(Object.keys(shape)).toEqual(expect.arrayContaining([
-      'mode', 'limit', 'full', 'page', 'slug', 'think', 'template_id', 'tag', 'from', 'to',
-      'keyword', 'source', 'chat_id',
-    ]));
-    expect(insightToolSchema.parse({ mode: 'history' }).mode).toBe('history');
-    expect(insightToolSchema.safeParse({}).success).toBe(false);
-  });
-
-  it('拒绝未知 mode，且生成 mode 不能混进只读字段组合', () => {
-    expect(insightInputSchema.safeParse({ mode: 'search' }).success).toBe(false);
-    expect(insightInputSchema.safeParse({ mode: 'query', slug: 'abcd' }).success).toBe(false);
-    const query = insightInputSchema.parse({ mode: 'query', template_id: '5', from: '2026-01-01' });
-    expect(query).toMatchObject({ mode: 'query', template_id: '5', from: '2026-01-01' });
-    expect('slug' in query).toBe(false);
+  it('拒绝生成、旧参数和非法组合，校验失败时不发出请求', async () => {
+    for (const input of [
+      { mode: 'memo', slug: 'abcd' }, { mode: 'query', template_id: '1' }, { mode: 'related', slug: 'abcd' },
+      { view: 'query' }, { view: 'generate' }, { full: true }, { keyword: '测试' },
+      { page: -1 }, { page: 0 }, { page: 1.2 }, { page: '2' }, { page: 100_001 },
+      { chat_id: '  ' }, { chat_id: '..' }, { chat_id: 'id', page: 1 }, { chat_id: 'id', view: 'templates' },
+    ]) {
+      expect((await call(input)).isError, JSON.stringify(input)).toBe(true);
+    }
+    expect(apiCall).not.toHaveBeenCalled();
   });
 });

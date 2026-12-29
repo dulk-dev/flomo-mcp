@@ -1,18 +1,32 @@
 #!/usr/bin/env node
-import 'dotenv/config';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from './config.js';
+import { FlomoError } from './errors.js';
 import { FlomoClient } from './flomo/client.js';
-import { DirStore } from './flomo/store.js';
+import { MemoStore } from './flomo/store.js';
 import { createFlomoMcpServer } from './server.js';
-import { startMemoSync } from './sync.js';
+import { MemoSync } from './sync.js';
 
-const config = loadConfig();
-const store = new DirStore(config.dataDir);
-const client = new FlomoClient(store, config.credentials);
-const every = config.syncIntervalMs > 0 ? `每 ${config.syncIntervalMs}ms` : '已关闭';
-process.stderr.write(`flomo-mcp stdio，缓存 ${config.dataDir}，定时同步${every}\n`);
-startMemoSync(client, store, config.syncIntervalMs);
+async function main() {
+  const config = loadConfig();
+  const client = new FlomoClient(config.credentials);
+  const { id } = await client.verifyIdentity();
+  const store = new MemoStore(config.dataDir, id);
+  const sync = new MemoSync(client, store);
+  const mcp = createFlomoMcpServer({ client, store, sync });
+  mcp.server.onclose = () => {
+    sync.stop();
+    store.close();
+  };
+  process.stdin.once('end', () => void mcp.close());
+  await mcp.connect(new StdioServerTransport());
+  sync.start();
+}
 
-const mcp = createFlomoMcpServer({ client, store });
-await mcp.connect(new StdioServerTransport());
+try {
+  await main();
+} catch (error) {
+  const message = error instanceof FlomoError ? error.message : '启动失败，请检查 Node 版本与本地数据目录。';
+  process.stderr.write(`flomo-mcp ${message}\n`);
+  process.exitCode = 1;
+}
