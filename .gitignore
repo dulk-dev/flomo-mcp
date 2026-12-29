@@ -8,4 +8,5 @@ cache/
 .dev.vars
 .mcp-api-key
 .secrets-bulk.json
+/tmp/
 

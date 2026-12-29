@@ -1,43 +1,107 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { FlomoEmptyError } from '../errors.js';
-import { asMemo, htmlToText, memoUrl, normalizeImages, normalizeTags, requireSlugArg, syncMemoCache } from '../flomo/memos.js';
-import { v1 } from '../flomo/types.js';
-import { runTool, type ToolContext } from './result.js';
+import {
+  FlomoApiError, FlomoArgumentError, FlomoAuthError, FlomoNetworkError, FlomoNotFoundError,
+} from '../errors.js';
+import {
+  asRecord, fetchDetail, htmlToText, memoUrl, memoVersion, parseMemo, requireSlugArg,
+} from '../flomo/memos.js';
+import { type Memo, v1 } from '../flomo/types.js';
+import type { ToolContext } from './result.js';
 
-export function registerGet(server: McpServer, ctx: ToolContext): void {
-  server.registerTool(
-    'flomo_get',
-    {
-      description: '查看单条 memo 详情（实时数据，含原始 HTML 与置顶/引用数）。回收站条目会回落本地缓存',
-      inputSchema: z.object({
-        slug: z.string().describe('memo 的 slug（列表工具的 slug 字段）'),
-      }),
-    },
-    async (args) => runTool(async () => {
-      const slug = requireSlugArg(args.slug);
-      let memo;
-      try {
-        memo = asMemo(await ctx.client.apiCall('GET', v1(`/memo/${encodeURIComponent(slug)}`), {}));
-      } catch (error) {
-        const cache = await syncMemoCache(ctx.client, ctx.store).catch(() => null);
-        memo = cache?.memos?.[slug] ? asMemo(cache.memos[slug]) : null;
-        if (!memo) throw error;
-      }
-      if (!memo?.slug) throw new FlomoEmptyError(`memo "${slug}" 不存在或已被彻底删除`);
-      return [{
-        slug: String(memo.slug),
-        content: htmlToText(memo.content),
-        html: String(memo.content || ''),
-        tags: normalizeTags(memo.tags),
-        images: normalizeImages(memo.files),
-        pin: Number(memo.pin) === 1,
-        linked_count: Number(memo.linked_count ?? 0),
-        created_at: String(memo.created_at || ''),
-        updated_at: String(memo.updated_at || ''),
-        deleted_at: memo.deleted_at ? String(memo.deleted_at) : null,
-        url: memoUrl(String(memo.slug)),
-      }];
-    }),
-  );
+export const getInput = z.object({
+  ids: z.array(z.string()).min(1).max(10),
+  view: z.enum(['full', 'links', 'related', 'history']).optional(),
+  page: z.number().int().min(1).max(100_000).optional(),
+}).strict();
+
+function full(memo: Memo) {
+  return {
+    id: memo.slug, content: htmlToText(memo.content), version: memoVersion(memo),
+    tags: memo.tags, created_at: memo.created_at, updated_at: memo.updated_at,
+    deleted_at: memo.deleted_at ?? undefined, source: memo.source, memo_from: memo.memo_from,
+    pin: memo.pin, files: memo.files, url: memoUrl(memo.slug),
+  };
+}
+
+function list(data: unknown): unknown[] {
+  if (!Array.isArray(data)) throw new FlomoApiError('无法识别 flomo 返回的列表');
+  return data;
+}
+
+function linkedIds(raw: unknown, owner: string) {
+  const ids = new Set<string>();
+  for (const item of list(raw)) {
+    const memo = asRecord(item);
+    if (memo?.creator_id != null && String(memo.creator_id) !== owner) throw new FlomoAuthError('引用账号不符');
+    if (memo?.deleted_at) continue;
+    if (typeof memo?.slug !== 'string') throw new FlomoApiError('引用缺少笔记 ID');
+    ids.add(requireSlugArg(memo.slug));
+  }
+  return [...ids];
+}
+
+function history(item: unknown, owner: string) {
+  const r = asRecord(item);
+  if (r?.creator_id != null && String(r.creator_id) !== owner) throw new FlomoAuthError('修订账号不符');
+  if (!r || typeof r.old_value !== 'string' || typeof r.new_value !== 'string') {
+    throw new FlomoApiError('无法识别修订记录');
+  }
+  return { edited_at: r.created_at2 ?? r.created_at, before: htmlToText(r.old_value), after: htmlToText(r.new_value) };
+}
+
+function related(item: unknown, owner: string) {
+  const r = asRecord(item);
+  const memo = asRecord(r?.memo);
+  if (memo?.creator_id != null && String(memo.creator_id) !== owner) throw new FlomoAuthError('推荐账号不符');
+  if (typeof memo?.content !== 'string' || typeof memo.slug !== 'string') throw new FlomoApiError('无法识别推荐笔记');
+  const text = htmlToText(memo.content);
+  return { id: requireSlugArg(memo.slug), similarity: r?.similarity, snippet: text.length > 96 ? text.slice(0, 96) + '…' : text };
+}
+
+async function getOne({ client, store }: ToolContext, id: string, view: string, page: number) {
+  const path = `/memo/${encodeURIComponent(id)}`;
+  const owner = store.ownerId;
+  const cached = store.read.memo(id);
+  if (view === 'full' && cached?.deleted_at) return { ...full(cached), source_data: 'trash_cache' };
+  try {
+    if (view === 'history' || view === 'related') {
+      // Revisions may contain no identity fields. Verify the parent memo first.
+      if (!cached) await fetchDetail(client, owner, id);
+      const revisions = view === 'history';
+      const data = revisions
+        ? await client.apiCall('GET', v1(`${path}/revisions`))
+        : await client.apiCall('GET', v1(`${path}/recommended`), { type: '1', no_same_tag: '0' });
+      const rows = list(data);
+      const size = revisions ? 5 : 10;
+      const chunk = rows.slice((page - 1) * size, page * size);
+      const items = chunk.map(row => revisions ? history(row, owner) : related(row, owner));
+      return { id, items, next_page: rows.length > page * size ? page + 1 : null };
+    }
+    // Re-read the remote version on explicit get so a concurrent edit can be resolved immediately.
+    const data = await client.apiCall('GET', v1(path));
+    const memo = parseMemo(data, owner, id);
+    if (view === 'full') return full(memo);
+    const raw = asRecord(data)!;
+    return { id, outgoing: linkedIds(raw.linked_memos, owner), incoming: linkedIds(raw.backlinked_memos, owner) };
+  } catch (error) {
+    if (error instanceof FlomoAuthError) client.invalidate();
+    if (error instanceof FlomoNotFoundError) return { id, error: 'not_found' };
+    if (error instanceof FlomoNetworkError && cached && (view === 'full' || view === 'links')) {
+      client.assertAuthorized();
+      const item = view === 'full' ? full(cached) : store.read.links(id);
+      return { ...item, source_data: 'cache', stale: true };
+    }
+    throw error;
+  }
+}
+
+export async function getMemos(ctx: ToolContext, args: z.infer<typeof getInput>) {
+  const view = args.view ?? 'full';
+  if (args.page && view !== 'history' && view !== 'related') {
+    throw new FlomoArgumentError('仅 history 和 related 支持分页');
+  }
+  const ids = [...new Set(args.ids.map(id => requireSlugArg(id)))];
+  ctx.client.assertAuthorized();
+  const items = await Promise.all(ids.map(id => getOne(ctx, id, view, args.page ?? 1)));
+  return { items, cache: ctx.sync.status() };
 }
