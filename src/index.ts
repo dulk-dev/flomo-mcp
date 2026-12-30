@@ -8,6 +8,10 @@ import { createFlomoMcpServer } from './server.js';
 import { MemoSync } from './sync.js';
 
 async function main() {
+  if (process.argv[2] === 'login') {
+    const { runLogin } = await import('./login.js');
+    return runLogin();
+  }
   const config = loadConfig();
   const client = new FlomoClient(config.credentials);
   const { id } = await client.verifyIdentity();

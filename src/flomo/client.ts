@@ -100,6 +100,16 @@ function insightRemaining(raw: unknown): number | null {
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
+const LOGIN_URL = v2('/user/web/login_by_email');
+const CAPTCHA_URL = v1('/app/captcha/');
+const SEND_URL = v2('/auth/login_verify/send');
+const CONFIRM_URL = v2('/auth/login_verify/confirm');
+
+class LoginChallenge extends FlomoAuthError {
+  constructor(readonly id: string) {
+    super('需要额外的登录验证，请在终端运行 flomo-mcp login 后配置 FLOMO_ACCESS_TOKEN。');
+  }
+}
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -160,6 +170,24 @@ async function request(method: string, url: string, extra: ApiParams, token?: st
 
   // Never forward upstream error text, which may echo a secret or private input.
   const message = typeof result?.message === 'string' ? result.message : '';
+  if (!token && url === CAPTCHA_URL && status < 500) {
+    throw new FlomoAuthError('获取图形验证码失败，请稍后重新运行 login。');
+  }
+  if (!token && (url === SEND_URL || url === CONFIRM_URL) && status < 500) {
+    throw new FlomoAuthError(url === SEND_URL
+      ? '安全验证码发送失败，请稍后重新登录。'
+      : '安全验证失败，请检查验证码是否正确或已过期后重新登录。');
+  }
+  if (!token && url === LOGIN_URL) {
+    if (String(code) === '-40' || (String(code) !== '-41' && /验证码/.test(message))) {
+      throw new FlomoAuthError('需要有效的图形验证码，请在终端运行 flomo-mcp login 后配置 FLOMO_ACCESS_TOKEN。');
+    }
+    if (String(code) === '-41' || message.includes('不支持登录验证')) {
+      const id = asObject(result?.data)?.challenge_id;
+      if (String(code) === '-41' && typeof id === 'string' && id) throw new LoginChallenge(id);
+      throw new FlomoAuthError('需要额外的登录验证，请在 https://v.flomoapp.com/login 完成验证后配置 FLOMO_ACCESS_TOKEN。');
+    }
+  }
   if (code === -11 || code === -10 || code === '-11' || code === '-10' || code === 401 || code === '401') {
     throw new FlomoAuthError('flomo 登录态失效，请检查凭据并重启。');
   }
@@ -185,6 +213,42 @@ async function request(method: string, url: string, extra: ApiParams, token?: st
   }
   const reason = typeof code === 'number' ? `，错误码 ${code}` : '';
   throw new FlomoApiError(`flomo 拒绝请求（HTTP ${status}${reason}）。`);
+}
+
+type LoginPrompts = {
+  captcha(image: Buffer): Promise<string>;
+  confirmSend(): Promise<boolean>;
+  securityCode(): Promise<string>;
+};
+
+export async function login({ account, password }: FlomoCredentials, prompts?: LoginPrompts): Promise<string> {
+  if (!account || !password) throw new FlomoAuthError('请设置 FLOMO_ACCOUNT（手机号或邮箱）和 FLOMO_PASSWORD。');
+  const params: ApiParams = { email: account, password };
+  if (prompts) {
+    const captcha = asObject(await request('GET', CAPTCHA_URL, {}));
+    const image = typeof captcha?.image === 'string' && /^data:image\/png;base64,([A-Za-z0-9+/]+=*)$/.exec(captcha.image);
+    if (!image || typeof captcha?.code_key !== 'string' || !captcha.code_key) {
+      throw new FlomoAuthError('未获取到有效的图形验证码，请重新运行 login。');
+    }
+    params.captcha_code_key = captcha.code_key;
+    params.captcha_code = (await prompts.captcha(Buffer.from(image[1], 'base64'))).trim();
+    if (!params.captcha_code) throw new FlomoAuthError('未填写验证码，已取消登录。');
+  }
+  let result;
+  try {
+    result = asObject(await request('POST', LOGIN_URL, params));
+  } catch (error) {
+    if (!(error instanceof LoginChallenge) || !prompts) throw error;
+    if (!await prompts.confirmSend()) throw new FlomoAuthError('已取消登录。');
+    const challenge_id = error.id;
+    await request('POST', SEND_URL, { challenge_id });
+    const verify_code = (await prompts.securityCode()).trim();
+    if (!verify_code) throw new FlomoAuthError('未填写安全验证码，已取消登录。');
+    result = asObject(await request('POST', CONFIRM_URL, { challenge_id, verify_code }));
+  }
+  const token = asObject(result?.auth)?.access_token ?? result?.access_token;
+  if (typeof token !== 'string' || !token.trim()) throw new FlomoAuthError('登录未返回有效凭据。');
+  return token;
 }
 
 export class FlomoClient {
@@ -220,7 +284,7 @@ export class FlomoClient {
   private async verify(): Promise<Identity> {
     this.checkRevocation();
     try {
-      const token = this.session?.token || this.credentials.accessToken || await this.login();
+      const token = this.session?.token || this.credentials.accessToken || await login(this.credentials);
       this.checkRevocation();
       const user = asObject(await request('GET', v1('/user/me'), {}, token));
       this.checkRevocation();
@@ -278,20 +342,5 @@ export class FlomoClient {
       if (error instanceof FlomoAuthError) this.invalidate();
       throw error;
     }
-  }
-
-  private async login(): Promise<string> {
-    const { account, password } = this.credentials;
-    if (!account || !password) throw new FlomoAuthError('缺少 flomo 登录凭据。');
-    const result = asObject(await request('POST', v1('/user/login_by_email'), {
-      email: account,
-      password,
-      wechat_union_id: '',
-      wechat_oa_open_id: '',
-      apple_sub: '',
-    }));
-    const token = result?.access_token;
-    if (typeof token !== 'string' || !token.trim()) throw new FlomoAuthError('登录未返回有效凭据。');
-    return token;
   }
 }
