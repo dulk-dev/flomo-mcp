@@ -5,6 +5,11 @@ import { loadConfig } from '../src/config.js';
 import { FlomoAuthError } from '../src/errors.js';
 
 describe('loadConfig', () => {
+  it.each(['Bearer ', 'Bearer Bearer token', 'token\nother'])('显式 Token 格式无效时拒绝回退到账密', value => {
+    expect(() => loadConfig({ FLOMO_ACCESS_TOKEN: value, FLOMO_ACCOUNT: 'unused', FLOMO_PASSWORD: 'unused' }))
+      .toThrow(FlomoAuthError);
+  });
+
   it('仅凭 Token 即可启动，默认目录在用户数据目录下', () => {
     const root = path.join(homedir(), 'appdata');
     const config = loadConfig({ FLOMO_ACCESS_TOKEN: '  tok ', LOCALAPPDATA: root, XDG_DATA_HOME: root });

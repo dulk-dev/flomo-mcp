@@ -4,12 +4,18 @@ import {
   FlomoApiError, FlomoAuthError, FlomoNetworkError, FlomoNotFoundError,
   FlomoTimeoutError, FlomoWriteUnknownError,
 } from '../src/errors.js';
-import { FlomoClient } from '../src/flomo/client.js';
+import { FlomoClient, login } from '../src/flomo/client.js';
+import { loadConfig } from '../src/config.js';
 import { v1, v2 } from '../src/flomo/types.js';
 
 const credentials = { accessToken: 'secret', account: 'unused', password: 'password' };
 const success = (data: unknown) => Response.json({ code: 0, data });
 const identity = () => success({ id: 12, name: 'mock' });
+const prompts = {
+  captcha: async () => 'abcd',
+  confirmSend: async () => true,
+  securityCode: async () => '012345',
+};
 
 function fixture(accessToken: string | null = credentials.accessToken) {
   const fetcher = vi.fn<typeof fetch>();
@@ -23,6 +29,16 @@ afterEach(() => {
 });
 
 describe('账号隔离', () => {
+  it.each(['secret', 'Bearer secret', '  bearer   secret  '])('Token 配置 %s 只发送一次 Bearer 前缀', async value => {
+    const { fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(identity());
+    const config = loadConfig({ FLOMO_ACCESS_TOKEN: value, FLOMO_ACCOUNT: 'unused', FLOMO_PASSWORD: 'unused' });
+    await new FlomoClient(config.credentials).verifyIdentity();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(String(fetcher.mock.calls[0][0]).split('?')[0]).toBe(v1('/user/me'));
+    expect(fetcher.mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer secret' });
+  });
+
   it('未核验身份时拒绝读写，显式 Token 只用于 flomo，且不跟随重定向', async () => {
     const { client, fetcher } = fixture();
     expect(() => client.assertAuthorized()).toThrow(FlomoAuthError);
@@ -48,10 +64,57 @@ describe('账号隔离', () => {
     await Promise.all([client.verifyIdentity(), client.verifyIdentity()]);
     await client.verifyIdentity();
     expect(fetcher).toHaveBeenCalledTimes(3);
-    expect(fetcher.mock.calls[0][0]).toBe(v1('/user/login_by_email'));
+    expect(fetcher.mock.calls[0][0]).toBe(v2('/user/web/login_by_email'));
     expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toMatchObject({ email: 'unused', password: 'password' });
     expect(fetcher.mock.calls[1][1]?.headers).toMatchObject({ Authorization: 'Bearer issued' });
     expect(fetcher.mock.calls[2][1]?.headers).toMatchObject({ Authorization: 'Bearer issued' });
+  });
+
+  it('手机号与用户输入的图形验证码一起提交，读取 v2 的 auth 凭据', async () => {
+    const { fetcher } = fixture(null);
+    fetcher.mockResolvedValueOnce(success({ image: 'data:image/png;base64,YWJj', code_key: 'key' }))
+      .mockResolvedValueOnce(success({ auth: { access_token: 'issued' } }));
+    const prompt = vi.fn(async (_image: Buffer) => ' ab12 ');
+    await expect(login({ ...credentials, accessToken: null, account: '13800000000' }, { ...prompts, captcha: prompt })).resolves.toBe('issued');
+    expect(prompt).toHaveBeenCalledWith(Buffer.from('abc'));
+    expect(String(fetcher.mock.calls[0][0]).split('?')[0]).toBe(v1('/app/captcha/'));
+    expect(fetcher.mock.calls[1][0]).toBe(v2('/user/web/login_by_email'));
+    expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toMatchObject({
+      email: '13800000000', password: 'password', captcha_code_key: 'key', captcha_code: 'ab12',
+    });
+  });
+
+  it.each([[-40, '图形验证码'], ['-41', '额外的登录验证']] as const)('登录验证 %s 提供操作提示且不泄露原文', async (code, hint) => {
+    const { client, fetcher } = fixture(null);
+    fetcher.mockResolvedValueOnce(Response.json({ code, message: 'secret' }));
+    const result = client.verifyIdentity();
+    await expect(result).rejects.toThrow(hint);
+    await expect(result).rejects.not.toThrow('secret');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('取消验证码时不发送账号密码', async () => {
+    const { fetcher } = fixture(null);
+    fetcher.mockResolvedValueOnce(success({ image: 'data:image/png;base64,YWJj', code_key: 'key' }));
+    await expect(login(credentials, { ...prompts, captcha: async () => ' ' })).rejects.toThrow('取消');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])('异地安全验证仅在用户同意后发送，用户同意 %s', async agree => {
+    const { fetcher } = fixture(null);
+    fetcher.mockResolvedValueOnce(success({ image: 'data:image/png;base64,YWJj', code_key: 'key' }))
+      .mockResolvedValueOnce(Response.json({ code: -41, data: { challenge_id: 'id' } }))
+      .mockResolvedValueOnce(success({ retry_after: 60 }))
+      .mockResolvedValueOnce(success({ auth: { access_token: 'verified' } }));
+    const result = login(credentials, { ...prompts, confirmSend: async () => agree });
+    if (!agree) {
+      await expect(result).rejects.toThrow('取消');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      return;
+    }
+    await expect(result).resolves.toBe('verified');
+    expect(fetcher.mock.calls.slice(2).map(([url]) => url)).toEqual([v2('/auth/login_verify/send'), v2('/auth/login_verify/confirm')]);
+    expect(JSON.parse(String(fetcher.mock.calls[3][1]?.body))).toMatchObject({ challenge_id: 'id', verify_code: '012345' });
   });
 
   it.each([0, -2, '01', '12/other', '1.2', null, [12], Number.MAX_SAFE_INTEGER + 1, '13'])(

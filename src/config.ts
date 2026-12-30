@@ -23,8 +23,12 @@ function dataDir(env: Env): string {
 }
 
 export function loadConfig(env: Env = process.env): AppConfig {
-  const accessToken = env.FLOMO_ACCESS_TOKEN?.trim();
-  if (accessToken) {
+  const rawToken = env.FLOMO_ACCESS_TOKEN?.trim();
+  if (rawToken) {
+    const accessToken = rawToken.replace(/^Bearer(?:[ \t]+|$)/i, '');
+    if (!accessToken || /\s/.test(accessToken)) {
+      throw new FlomoAuthError('FLOMO_ACCESS_TOKEN 格式无效，请填写完整的 Token，可带 Bearer 前缀。');
+    }
     return { dataDir: dataDir(env), credentials: { accessToken, account: null, password: null } };
   }
 
