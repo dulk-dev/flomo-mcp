@@ -28,6 +28,12 @@ async function connect() {
 }
 
 describe('stdio 握手与工具调用', () => {
+  it('握手返回当前 npm 包版本', async () => {
+    const { client } = await connect();
+    const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+    expect(client.getServerVersion()).toMatchObject({ name: 'flomo-mcp', version });
+  });
+
   it('认证失败在建库前退出，忽略旧全局 token，不泄露凭据', () => {
     const root = tempDir();
     const old = path.join(root, 'token.json');
