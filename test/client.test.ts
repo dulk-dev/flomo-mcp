@@ -5,6 +5,7 @@ import {
   FlomoTimeoutError, FlomoWriteUnknownError,
 } from '../src/errors.js';
 import { FlomoClient, login } from '../src/flomo/client.js';
+import { loadConfig } from '../src/config.js';
 import { v1, v2 } from '../src/flomo/types.js';
 
 const credentials = { accessToken: 'secret', account: 'unused', password: 'password' };
@@ -28,6 +29,16 @@ afterEach(() => {
 });
 
 describe('账号隔离', () => {
+  it.each(['secret', 'Bearer secret', '  bearer   secret  '])('Token 配置 %s 只发送一次 Bearer 前缀', async value => {
+    const { fetcher } = fixture();
+    fetcher.mockResolvedValueOnce(identity());
+    const config = loadConfig({ FLOMO_ACCESS_TOKEN: value, FLOMO_ACCOUNT: 'unused', FLOMO_PASSWORD: 'unused' });
+    await new FlomoClient(config.credentials).verifyIdentity();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(String(fetcher.mock.calls[0][0]).split('?')[0]).toBe(v1('/user/me'));
+    expect(fetcher.mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer secret' });
+  });
+
   it('未核验身份时拒绝读写，显式 Token 只用于 flomo，且不跟随重定向', async () => {
     const { client, fetcher } = fixture();
     expect(() => client.assertAuthorized()).toThrow(FlomoAuthError);
