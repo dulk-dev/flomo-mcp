@@ -26,6 +26,19 @@
 
 不要把凭据提交到仓库。正式入口只使用进程环境变量，不主动读取工作目录的 `.env`。客户端需要能从自己的 PATH 找到 Node 和 npx。Windows 客户端若无法直接启动 npx，可将命令改为 `cmd`，参数改为 `["/c", "npx", "-y", "@dulk-dev/flomo-mcp@2"]`。
 
+### 自定义数据目录（可选）
+
+默认情况下，flomo-mcp 使用[各系统的默认数据目录](#本地数据与同步)。如需更改，在上面的 `env` 中添加 `FLOMO_DATA_DIR`，保留原有登录凭据。建议使用绝对路径，例如在 macOS 上：
+
+```json
+{
+  "FLOMO_ACCESS_TOKEN": "替换为 flomo 网页的 access_token",
+  "FLOMO_DATA_DIR": "/Users/alice/Data/flomo-mcp"
+}
+```
+
+Windows 可填写 `D:/Data/flomo-mcp`。重启 MCP 客户端后，服务会在指定目录下按账号创建 `accounts/<账号 ID>/flomo.db`。切换到空目录会重新同步笔记，旧数据库不会自动迁移。
+
 ## 怎么用
 
 可以直接对 Agent 说“找出去年 #读书 下同时带图片和语音的笔记”，或者“读一下第 2 条和它的反向引用，然后引用这条笔记写下我的想法”。
